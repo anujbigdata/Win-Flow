@@ -1,7 +1,7 @@
 # PROGRESS.md — Win-Flow Build Tracker
 
-**Last Updated:** 2026-12-30  
-**Current Phase:** Dedicated-First GPU Selection & Modern Minimalist UI Redesign Complete → Ready for Live Microphone Desktop QA
+**Last Updated:** 2026-12-31  
+**Current Phase:** Windows Release `v0.1.0` (`setup.exe` + Portable `.zip`) Packaged & Published on GitHub
 
 ---
 
@@ -68,6 +68,7 @@
 - [x] Dedicated-first GPU selection (`GpuPreference::PreferDiscrete` -> `IntegratedGpu` fallback, `rune::set_gpu_adapter_selector`, hardware enumeration in `crates/winflow-app/src/gpu.rs`, and `Settings -> Graphics & GPU Rendering` live readout + policy selector)
 - [x] Modern minimalist UI audit & redesign across floating HUD (`hud.rs`), sidebar shell (`dashboard.rs`), palette (`theme.rs` + light-theme unchecked `Switch` contrast fix), shared primitives (`widgets.rs`), and all 4 views (`home.rs`, `languages.rs`, `dictionary.rs`, `settings.rs`)
 - [x] Release build (`cargo build --release -p winflow-app` -> `target/release/winflow-app.exe`, `53,816,320` B) & release headless-flag guard in `crates/winflow-app/src/main.rs`
+- [x] Pure-Rust Windows packaging via `rune-update` (`win-install`, `win-resources`, `assets/winflow.ico`, `assets/winflow.manifest`, `crates/winflow-app/src/bin/winflow-pack.rs`) producing verified `Win-Flow-v0.1.0-windows-x86_64-setup.exe` (`77,432,408` B) and portable `Win-Flow-v0.1.0-windows-x86_64.zip` (`23,143,841` B) + tag `v0.1.0` GitHub Release upload
 - [ ] User interactive live-microphone QA across Desktop (clipboard fallback), Notepad, VS Code, Chrome, Terminal (Hindi, Hinglish, English, mixed multi-turn)
 
 ---
@@ -91,6 +92,7 @@
 | 2026-12-30 | `cargo build --release -p winflow-app` + `hud_listening_auto.png` / `dash_languages.png` / `dash_home.png` + `--script` | Exit 0 (`warnings: []`) | `target/release/winflow-app.exe` (`53,778,432` B); visually inspected updated `AUTO` HUD + `Languages` hero card |
 | 2026-12-30 | Headless DX12 GPU & minimalist UI snapshots (`hud_listening_auto`, `dash_{home,home_light,languages,languages_light,dictionary,settings,settings_full,settings_light}.png`, `dash_settings.json`, `script_final.json`) | Exit 0 (`warnings: []`) | Selected `"NVIDIA GeForce GTX 1650" (wgpu; Dx12, DiscreteGpu): app adapter selector`; Settings shows `Detected: NVIDIA GeForce GTX 1650 (Dedicated) · AMD Radeon(TM) Graphics (Integrated)` |
 | 2026-12-30 | `cargo clippy --no-deps ... -- -D warnings`, `cargo test --workspace`, `cargo build --release -p winflow-app` | Exit 0 (0 clippy warnings; 67 unit + 2 doc tests passed) | `tinyasr` 32+2 (`0.09s`), `winflow-app` 4 (`0.31s`), `winflow-asr` 9 (`1.08s`), `winflow-audio` 4 (`0.00s`), `winflow-core` 14 (`0.01s`), `winflow-win32` 4 (`0.00s`); release `target/release/winflow-app.exe` (`53,816,320` B) |
+| 2026-12-31 | `cargo clippy --offline --no-deps ... -- -D warnings`, `cargo test --offline --workspace`, `cargo run --offline --release --bin winflow-pack` | Exit 0 (0 clippy warnings; 67 unit + 2 doc tests passed) | Built & SHA-256/ZIP-verified `Win-Flow-v0.1.0-windows-x86_64-setup.exe` (`77,432,408` B) and `Win-Flow-v0.1.0-windows-x86_64.zip` (`23,143,841` B) + `SHA256SUMS.txt` |
 
 ---
 

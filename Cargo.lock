@@ -716,6 +716,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-sha"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=25a802768bf3282b8773a6634c1a53326245d507#25a802768bf3282b8773a6634c1a53326245d507"
+
+[[package]]
 name = "rune-shape"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=25a802768bf3282b8773a6634c1a53326245d507#25a802768bf3282b8773a6634c1a53326245d507"
@@ -897,6 +902,18 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=25a802768bf3282b8773a6634c1a53326245d507#25a802768bf3282b8773a6634c1a53326245d507"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=25a802768bf3282b8773a6634c1a53326245d507#25a802768bf3282b8773a6634c1a53326245d507"
+dependencies = [
+ "rune-core",
+ "rune-deflate",
+ "rune-json",
+ "rune-sha",
+ "rune-win32",
 ]
 
 [[package]]
@@ -1300,8 +1317,10 @@ dependencies = [
 name = "winflow-app"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "rune",
  "rune-kit",
+ "rune-update",
  "winflow-asr",
  "winflow-audio",
  "winflow-core",

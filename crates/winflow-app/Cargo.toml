@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Win-Flow desktop app: Rune DX12 HUD overlay, system tray, and settings dashboard."
+default-run = "winflow-app"
 
 [dependencies]
 rune = { workspace = true }
@@ -12,6 +13,24 @@ winflow-asr = { workspace = true }
 winflow-audio = { workspace = true }
 winflow-core = { workspace = true }
 winflow-win32 = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+flate2 = { workspace = true }
+rune-update = { workspace = true }
+
+[build-dependencies]
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "25a802768bf3282b8773a6634c1a53326245d507", default-features = false, features = ["win-resources"] }
+
+[package.metadata.rune.bundle]
+name = "Win-Flow"
+id = "com.winflow.app"
+bin = "winflow-app"
+icon = "assets/winflow.ico"
+publisher = "CN=Win-Flow Contributors"
+shortcut_basename = "Win-Flow"
+formats = ["win-setup", "win-zip"]
+resources = ["assets/notification-icon.png:notification-icon.png"]
+mic = true
 
 [lints]
 workspace = true

@@ -18,6 +18,7 @@
 # Headless captures & scratch files
 /artifacts/
 *.png
+!crates/winflow-app/assets/*.png
 *.jsonl
 *.mp4
 

@@ -2,6 +2,7 @@
 //! and multi-page dashboard.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
 mod gpu;
@@ -46,7 +47,46 @@ fn is_headless_invocation() -> bool {
     })
 }
 
+#[cfg(target_os = "windows")]
+fn handle_windows_installer_flags() {
+    use rune_update::win_install::cli::{WinInstallHostOptions, run_if_asked_with_options};
+    use rune_update::win_install::product::ProductSpec;
+    use rune_update::win_install::ui::InstallUiText;
+
+    let ui_text = InstallUiText::default().title("Win-Flow Setup");
+    let options = WinInstallHostOptions::new()
+        .with_ui_text(ui_text)
+        .with_before_remove(Arc::new(|_ctx| {
+            let _ = winflow_win32::autostart::set_launch_at_login(false);
+            Ok(())
+        }));
+
+    run_if_asked_with_options(
+        || {
+            let data_root = winflow_core::AppPaths::resolve_default().root;
+            Some(
+                ProductSpec::new(
+                    "Win-Flow",
+                    "com.winflow.app",
+                    "winflow-app.exe",
+                    env!("CARGO_PKG_VERSION"),
+                )
+                .with_publisher("Win-Flow Contributors")
+                .with_homepage("https://github.com/anujbigdata/Win-Flow")
+                .with_scheme("winflow")
+                .with_app_artifact("winflow", "winflow-app")
+                .with_protected_data_dirs(vec![data_root]),
+            )
+        },
+        || Some(winflow_core::AppPaths::resolve_default().root),
+        options,
+    );
+}
+
 fn main() {
+    #[cfg(target_os = "windows")]
+    handle_windows_installer_flags();
+
     let headless = is_headless_invocation();
     let background = !headless && std::env::args().any(|a| a == "--background");
 
