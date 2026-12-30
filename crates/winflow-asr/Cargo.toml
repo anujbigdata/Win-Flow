@@ -1,0 +1,15 @@
+[package]
+name = "winflow-asr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Selective TinyASR model catalog, streaming worker, and Hinglish post-processing."
+
+[dependencies]
+flate2 = { workspace = true }
+sha2 = { workspace = true }
+tinyasr = { workspace = true }
+winflow-core = { workspace = true }
+
+[lints]
+workspace = true

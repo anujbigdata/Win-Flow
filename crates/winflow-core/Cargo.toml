@@ -1,0 +1,13 @@
+[package]
+name = "winflow-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure domain state machine, settings, history, and custom dictionary for Win-Flow."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

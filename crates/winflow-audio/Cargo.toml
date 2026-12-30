@@ -1,0 +1,13 @@
+[package]
+name = "winflow-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WASAPI microphone capture and 16 kHz mono resampling pipeline for Win-Flow."
+
+[dependencies]
+rune = { workspace = true }
+tinyasr = { workspace = true }
+
+[lints]
+workspace = true

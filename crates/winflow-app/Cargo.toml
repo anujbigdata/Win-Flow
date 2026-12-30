@@ -1,0 +1,17 @@
+[package]
+name = "winflow-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Win-Flow desktop app: Rune DX12 HUD overlay, system tray, and settings dashboard."
+
+[dependencies]
+rune = { workspace = true }
+rune-kit = { workspace = true }
+winflow-asr = { workspace = true }
+winflow-audio = { workspace = true }
+winflow-core = { workspace = true }
+winflow-win32 = { workspace = true }
+
+[lints]
+workspace = true

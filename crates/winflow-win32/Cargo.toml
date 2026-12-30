@@ -1,0 +1,15 @@
+[package]
+name = "winflow-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Isolated Windows FFI boundary: Caps Lock WH_KEYBOARD_LL hook, UIA focus probe, and text injection."
+
+[dependencies]
+winflow-core = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true }
+
+[lints]
+workspace = true

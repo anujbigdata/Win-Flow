@@ -1,0 +1,28 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local offline ASR models (never commit downloaded binaries)
+/models/
+*.tzf
+*.tzf.gz
+*.onnx
+*.onnx.gz
+*.tpar
+*.tpar.gz
+*.bin
+*.bin.gz
+*.wav
+
+# Headless captures & scratch files
+/artifacts/
+*.png
+*.jsonl
+*.mp4
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

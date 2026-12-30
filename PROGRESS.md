@@ -1,0 +1,102 @@
+# PROGRESS.md — Win-Flow Build Tracker
+
+**Last Updated:** 2026-12-30  
+**Current Phase:** Dedicated-First GPU Selection & Modern Minimalist UI Redesign Complete → Ready for Live Microphone Desktop QA
+
+---
+
+## Quick Handoff Summary
+
+- **Repository initialized:** Fresh Rust workspace under `c:\Users\Anuj Singh\Documents\GitHub\Win-Flow`.
+- **Upstreams inspected & pinned:**
+  - `dkaraush/tinyasr` (`c2e03f26442ab2e4b9e14c3919a85eede2f86d84`)
+  - `anomalyco/rune` (`25a802768bf3282b8773a6634c1a53326245d507`)
+- **Active Toolchain:** `rustc 1.101.0` / `cargo 1.101.0`, `x86_64-pc-windows-gnullvm` (LLVM-MinGW).
+- **Decisions Locked (confirmed with user):**
+  - Languages: **`Auto` (Default — English, Hindi, and Hinglish active together via Silero VAD + TinyLID)** plus manual single-language overrides for English (`en`), Hindi (`hi-Deva`), and Hinglish (`hi` mixed Devanagari default + optional Romanized Latin post-processor).
+  - Trigger: Hybrid Caps Lock (hold = push-to-talk, quick tap = hands-free toggle, `Shift+CapsLock` = normal Caps Lock).
+  - Target/Clipboard: Paste into focused editable app (restore prior clipboard afterward by default); auto-copy to clipboard + toast when no editable app/field is focused.
+  - Graphics: **`GpuPreference::PreferDiscrete` (Default)** selects `DiscreteGpu` adapters (e.g., `NVIDIA GeForce GTX 1650`) over `IntegratedGpu`, falling back automatically to integrated graphics on iGPU-only PCs.
+
+---
+
+## Phase Checklist
+
+### Phase 0 — Workspace Bootstrap & Model Tooling
+- [x] Inspect `tinyasr`, `rune`, and local Windows Rust toolchain
+- [x] Create `AGENTS.md`, `PROGRESS.md`, and `.gitignore`
+- [x] Initialize Git repository (`git init`) and `.cargo/config.toml`
+- [x] Vendor `dkaraush/tinyasr` source-only into `third_party/tinyasr/` (without 1.4+ GiB `models/` directory)
+- [x] Create 5-crate Cargo workspace (`winflow-core`, `winflow-win32`, `winflow-audio`, `winflow-asr`, `winflow-app`)
+- [x] Verify `cargo test --workspace` compiles & passes with `tinyasr`, `rune`, `rune-kit`, and `windows` on `x86_64-pc-windows-gnullvm`
+- [x] Verify Rune DX12 headless render (`--snap artifacts/bootstrap.png --tree artifacts/bootstrap.json --settle`)
+- [x] Create `scripts/fetch-models.ps1` and download/verify the 5 offline TinyASR models (`%LOCALAPPDATA%\WinFlow\models`)
+
+### Phase 1 — Core State Machine & Persistence (`winflow-core`)
+- [x] Domain types (`AppSettings`, `LanguageMode`, `HinglishScript`, `CapsLockMode`, `InjectionMethod`, `HudPosition`, `ThemePreference`) in `crates/winflow-core/src/config.rs`
+- [x] Pure `DictationMachine` state transitions (instant `CapsDown` start, hybrid hold >= 280 ms / quick tap lock, Esc cancel, empty-transcript guard, editable auto-paste vs clipboard-only fallback + toast auto-expiry/preemption) + 6 unit tests in `crates/winflow-core/src/machine.rs`
+- [x] Crash-safe atomic JSON persistence (`%LOCALAPPDATA%\WinFlow\`) in `crates/winflow-core/src/storage.rs`
+- [x] Custom dictionary, voice snippets (with Devanagari + Latin word-boundary matching & `tinyasr` context phrase export), and newest-first history/stats store in `crates/winflow-core/src/dictionary.rs` and `crates/winflow-core/src/history.rs`
+
+### Phase 2 — Audio Capture & TinyASR Engine (`winflow-audio` & `winflow-asr`)
+- [x] WASAPI `AudioInputStream` capture with native 16 kHz / fallback mix-rate resampling + `open_synthetic` test support (`crates/winflow-audio/src/capture.rs`, `resample.rs`)
+- [x] Lock-free 12-band HUD waveform & RMS/peak meter (`crates/winflow-audio/src/meter.rs`)
+- [x] Selective model loader & background TinyASR worker (`Session` streaming + second-pass, `tinypar`, `set_context_phrases`, `tinylid` Hinglish→English auto-routing with buffered replay) (`crates/winflow-asr/src/engine.rs`, `catalog.rs`)
+- [x] Offline Devanagari→Romanized Hinglish transliterator + punctuation/spacing post-processor (`crates/winflow-asr/src/hinglish.rs`, `postprocess.rs`)
+- [x] Enabled `[profile.dev.package.tinyasr] opt-level = 3` in `Cargo.toml` for fast dev inference (~0.75s full model load + test)
+
+### Phase 3 — Win32 Caps Lock Hook, Focus Probe & Injector (`winflow-win32`)
+- [x] Dedicated `WH_KEYBOARD_LL` thread intercepting `VK_CAPITAL` with OS toggle suppression, `LLKHF_INJECTED`/repeat guards, `Shift+CapsLock` passthrough, and active-dictation `Esc` cancel (`crates/winflow-win32/src/caps_hook.rs`)
+- [x] Foreground editability probe via `GetForegroundWindow` + `GetGUIThreadInfo` caret + cached STA `IUIAutomation` focused control (`crates/winflow-win32/src/focus.rs`)
+- [x] Atomic `Ctrl+V` clipboard-swap (with `GetClipboardSequenceNumber` safe prior-clipboard restoration) and `KEYEVENTF_UNICODE` text injector (`crates/winflow-win32/src/inject.rs`)
+- [x] Windows sign-in startup registration via `HKCU\...\Run` (`crates/winflow-win32/src/autostart.rs`)
+
+### Phase 4 — Rune Tray & Floating HUD Overlay (`winflow-app`)
+- [x] `App::new_with(...).keep_running().release_gpu_when_closed()` with `--background` `.windowless()` mode + dynamic procedural RGBA `Tray` icon & context menu (`Open Win-Flow`, `Start/Stop Dictation`, `Language` submenu, `Quit`) in `crates/winflow-app/src/tray.rs` & `main.rs`
+- [x] Non-activating `OverlaySpec` floating glass pill HUD (`KeyPolicy::None`, `OverlayInput::None`, `OverlayOptions { prewarm: true }`, `ContentSizing::Fit`) with `El::live_h_frac` 12-band equalizer (`Spring`), `El::live_text_reflow` partial captions, processing wave shimmer, and `"Copied to clipboard"` toast in `crates/winflow-app/src/ui/hud.rs`
+- [x] Full multi-threaded end-to-end `Orchestrator` bridge (`CapsHook` -> `DictationMachine` -> WASAPI `CaptureSession` -> `AsrEngine` -> STA Win32 `focus`/`inject` + JSON persistence + selective `.gz` model downloader) in `crates/winflow-app/src/bridge.rs`
+
+### Phase 5 — `rune-kit` Dashboard & Settings UI
+- [x] `rune_kit::shell::{Sidebar, SidebarRow}` navigation shell with live Caps Lock / TinyASR status card, top bar status badges, and `Transition::opacity()` page transitions in `crates/winflow-app/src/ui/dashboard.rs`
+- [x] Virtualized Home / History view (`El::virtual_rows`), 4 KPI summary cards, instant search `TextInput`, delivery badges (`Pasted in <App>` vs `Copied (<Reason>)`), and `CopyButton` in `crates/winflow-app/src/ui/home.rs`
+- [x] Languages & Selective Models page (English/Hindi/Hinglish selector cards, `HinglishScript` `SegmentedControl`, TinyLID/Low-RAM switches, 5-file SHA-256 verification status & in-app selective downloader) in `crates/winflow-app/src/ui/languages.rs`
+- [x] Personal Dictionary & Voice Snippets editor in `crates/winflow-app/src/ui/dictionary.rs` and Trigger / Injection / WASAPI Microphone Test / Theme / Startup Settings page in `crates/winflow-app/src/ui/settings.rs`
+- [x] Headless Rune verification across HUD scenes (`--window winflow-hud`), all 4 Dashboard scenes (`--snap`), Light theme (`--theme light`), element trees (`--tree`, `warnings: []`), and scripted sidebar navigation (`--script artifacts/nav_script.json`)
+
+### Phase 6 — End-to-End QA, GPU Policy & Minimalist Redesign
+- [x] `LanguageMode::Auto` multi-language mode (English + Hindi + Hinglish active simultaneously via Silero VAD segmentation + TinyLID routing + `config_version = 2` legacy upgrade + silent-hold `ToastKind::Info`)
+- [x] Dedicated-first GPU selection (`GpuPreference::PreferDiscrete` -> `IntegratedGpu` fallback, `rune::set_gpu_adapter_selector`, hardware enumeration in `crates/winflow-app/src/gpu.rs`, and `Settings -> Graphics & GPU Rendering` live readout + policy selector)
+- [x] Modern minimalist UI audit & redesign across floating HUD (`hud.rs`), sidebar shell (`dashboard.rs`), palette (`theme.rs` + light-theme unchecked `Switch` contrast fix), shared primitives (`widgets.rs`), and all 4 views (`home.rs`, `languages.rs`, `dictionary.rs`, `settings.rs`)
+- [x] Release build (`cargo build --release -p winflow-app` -> `target/release/winflow-app.exe`, `53,816,320` B) & release headless-flag guard in `crates/winflow-app/src/main.rs`
+- [ ] User interactive live-microphone QA across Desktop (clipboard fallback), Notepad, VS Code, Chrome, Terminal (Hindi, Hinglish, English, mixed multi-turn)
+
+---
+
+## Verification Log
+
+| Date | Command | Result | Notes |
+| :--- | :--- | :--- | :--- |
+| 2026-12-30 | `rustc -vV` | `1.101.0` (`x86_64-pc-windows-gnullvm`) | LLVM-MinGW `dlltool.exe` on `PATH` |
+| 2026-12-30 | `powershell -ExecutionPolicy Bypass -File scripts/fetch-models.ps1` | Exit 0 (All 5 verified) | `en-ru-uk.tzf` (36.49 MiB), `hi-mr-ur.tzf` (40.93 MiB), `silero_vad.onnx` (2.1 MiB), `tinylid.bin` (4.24 MiB), `tinypar.tpar` (0.77 MiB) in `%LOCALAPPDATA%\WinFlow\models` |
+| 2026-12-30 | `cargo test --workspace` | Exit 0 (All passed) | `tinyasr`: 32 passed + 2 doctests; `winflow-core`: 1; `winflow-audio`: 1; `winflow-asr`: 1; `winflow-win32` & `winflow-app`: compiled & linked |
+| 2026-12-30 | `cargo run -p winflow-app -- --snap artifacts/bootstrap.png --tree artifacts/bootstrap.json --settle` | Exit 0 (`warnings: []`) | Rendered on DX12 (`AMD Radeon(TM) Graphics`); `TinyASR v10 · Win32: true · Mics: 2 · Caps: false` |
+| 2026-12-30 | `cargo test -p winflow-core` | Exit 0 (13/13 passed) | Config upgrades, atomic storage, dictionary word boundaries (Latin/Devanagari), snippets, history/stats, and full `DictationMachine` transitions |
+| 2026-12-30 | `cargo clippy -p winflow-core --all-targets -- -D warnings` & `cargo check --workspace` | Exit 0 (0 warnings in `winflow-core`) | Full workspace compiles cleanly with Phase 1 `winflow-core` API |
+| 2026-12-30 | `cargo test --workspace` | Exit 0 (60 unit + 2 doc tests passed) | `tinyasr` 32+2 (`0.09s`), `winflow-core` 13 (`0.01s`), `winflow-asr` 7 (`0.75s`, loaded all 5 real models), `winflow-audio` 4 (`0.00s`), `winflow-win32` 4 (`0.00s`) |
+| 2026-12-30 | `cargo clippy --no-deps -p winflow-core -p winflow-audio -p winflow-asr -p winflow-win32 -p winflow-app --all-targets -- -D warnings` | Exit 0 (0 warnings) | All 5 Win-Flow crates pass strict `-D warnings` clippy |
+| 2026-12-30 | `cargo test --workspace` | Exit 0 (61 unit + 2 doc tests passed) | `tinyasr` 32+2 (`0.09s`), `winflow-app` 1 (`0.33s`), `winflow-asr` 7 (`0.73s`), `winflow-audio` 4 (`0.00s`), `winflow-core` 13 (`0.01s`), `winflow-win32` 4 (`0.00s`) |
+| 2026-12-30 | `winflow-app --window winflow-hud --scene ... --snap` + `--tree` | Exit 0 (`warnings: []`) | Rendered & inspected `listening`, `listening-locked`, `listening-hindi`, `processing`, `copied-toast`, `error-toast` |
+| 2026-12-30 | `winflow-app --scene <tab> --snap` (`home`, `languages`, `dictionary`, `settings`, `--theme light`) + `--script artifacts/nav_script.json --tree artifacts/script_final.json` | Exit 0 (`warnings: []`) | Rendered & inspected all 4 dashboard views + light theme + 132-frame scripted sidebar navigation |
+| 2026-12-30 | `cargo test --workspace` & `cargo clippy --no-deps ... -- -D warnings` (Post `Auto` + release guard) | Exit 0 (64 unit + 2 doc tests passed; 0 warnings) | `tinyasr` 32+2 (`0.09s`), `winflow-app` 1 (`0.33s`), `winflow-asr` 9 (`0.89s`), `winflow-audio` 4 (`0.00s`), `winflow-core` 14 (`0.01s`), `winflow-win32` 4 (`0.00s`) |
+| 2026-12-30 | `cargo build --release -p winflow-app` + `hud_listening_auto.png` / `dash_languages.png` / `dash_home.png` + `--script` | Exit 0 (`warnings: []`) | `target/release/winflow-app.exe` (`53,778,432` B); visually inspected updated `AUTO` HUD + `Languages` hero card |
+| 2026-12-30 | Headless DX12 GPU & minimalist UI snapshots (`hud_listening_auto`, `dash_{home,home_light,languages,languages_light,dictionary,settings,settings_full,settings_light}.png`, `dash_settings.json`, `script_final.json`) | Exit 0 (`warnings: []`) | Selected `"NVIDIA GeForce GTX 1650" (wgpu; Dx12, DiscreteGpu): app adapter selector`; Settings shows `Detected: NVIDIA GeForce GTX 1650 (Dedicated) · AMD Radeon(TM) Graphics (Integrated)` |
+| 2026-12-30 | `cargo clippy --no-deps ... -- -D warnings`, `cargo test --workspace`, `cargo build --release -p winflow-app` | Exit 0 (0 clippy warnings; 67 unit + 2 doc tests passed) | `tinyasr` 32+2 (`0.09s`), `winflow-app` 4 (`0.31s`), `winflow-asr` 9 (`1.08s`), `winflow-audio` 4 (`0.00s`), `winflow-core` 14 (`0.01s`), `winflow-win32` 4 (`0.00s`); release `target/release/winflow-app.exe` (`53,816,320` B) |
+
+---
+
+## Next Resume Step
+
+Run live interactive QA on Windows with Dedicated-first GPU selection, the modern minimalist UI, and `Auto (All 3)` active:
+1. Close any existing `winflow-app.exe` tray instance, then run `.\target\release\winflow-app.exe` (or `cargo run --release -p winflow-app`).
+2. Confirm `Settings -> Graphics & GPU Rendering` shows `NVIDIA GeForce GTX 1650 · Dedicated` active with `Dedicated First` selected.
+3. Test speaking **English**, **Hindi**, **Hinglish**, and mixed multi-pause sentences across Notepad, VS Code, Chrome, Windows Terminal, and Desktop (clipboard fallback toast).
