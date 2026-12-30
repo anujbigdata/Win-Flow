@@ -16,6 +16,7 @@ use crate::theme::{
     ICON_BOOK, ICON_GLOBE, ICON_HOME, ICON_SLIDERS, ICON_WAVE, WinFlowPalette, app_kit,
 };
 use crate::ui::widgets::status_pill;
+use crate::updater::UpdatePhase;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum NavTab {
@@ -92,6 +93,29 @@ pub(crate) const APP_SCENES: &[AppScene] = &[
     ("settings", |s| {
         scene_home(s);
         s.tab = NavTab::Settings;
+    }),
+    ("settings-update-ready", |s| {
+        scene_home(s);
+        s.tab = NavTab::Settings;
+        s.snapshot.update.phase = UpdatePhase::Ready {
+            version: "0.1.1".to_owned(),
+        };
+        s.snapshot.update.progress_frac = 1000;
+        s.snapshot.update.notes = Some(
+            "• Added one-click OpenCode-style auto-updates with Ed25519 manifest signing.\n• Fixed tray icon cleanup during seamless restarts."
+                .to_owned(),
+        );
+    }),
+    ("settings-downloading", |s| {
+        scene_home(s);
+        s.tab = NavTab::Settings;
+        s.snapshot.update.phase = UpdatePhase::Downloading {
+            version: "0.1.1".to_owned(),
+        };
+        s.snapshot.update.downloaded_bytes = 16 * 1024 * 1024;
+        s.snapshot.update.total_bytes = 36 * 1024 * 1024;
+        s.snapshot.update.progress_frac = 444;
+        s.bridge.update_progress().set(0.444);
     }),
 ];
 
@@ -243,15 +267,22 @@ fn build_sidebar(
 
     for (tab, glyph) in nav_items {
         let selected = s.tab == tab;
-        let row_el = SidebarRow::new(tab.label())
+        let mut row_builder = SidebarRow::new(tab.label())
             .icon(glyph)
             .height(34.0)
             .selected(selected)
             .on_select(move |state: &mut DashboardState, _| {
                 state.tab = tab;
-            })
-            .build(kit)
-            .key(format!("nav-{}", tab.label()));
+            });
+        if tab == NavTab::Settings && s.snapshot.update.has_actionable_update() {
+            row_builder = row_builder.trailing(
+                el().key("settings-update-dot")
+                    .size(7.0, 7.0)
+                    .radius(3.5)
+                    .fill(p.accent),
+            );
+        }
+        let row_el = row_builder.build(kit).key(format!("nav-{}", tab.label()));
         sb = sb.child(row_el);
     }
 
@@ -341,14 +372,16 @@ fn build_sidebar_dock(
         )
         .child(trigger_btn);
 
-    if let Some(gpu_line) = gpu_caption {
-        dock = dock.child(
-            text(gpu_line)
-                .font(TextStyle::new(11.0, 400.0).lh(14.0))
-                .color(p.theme.text_secondary)
-                .truncate(),
-        );
-    }
+    let footer_caption = match gpu_caption {
+        Some(gpu_line) => format!("v{} · {gpu_line}", env!("CARGO_PKG_VERSION")),
+        None => format!("Win-Flow v{}", env!("CARGO_PKG_VERSION")),
+    };
+    dock = dock.child(
+        text(footer_caption)
+            .font(TextStyle::new(11.0, 400.0).lh(14.0))
+            .color(p.theme.text_secondary)
+            .truncate(),
+    );
 
     dock
 }

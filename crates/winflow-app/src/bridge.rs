@@ -30,6 +30,7 @@ use crate::gpu::{GpuDeviceSummary, apply_gpu_preference, collect_hardware_gpus};
 use crate::tray::{tray_icon, tray_menu, tray_tooltip};
 use crate::ui::dashboard::DashboardState;
 use crate::ui::hud::HudState;
+use crate::updater::{UpdateUiState, UpdaterHost, open_release_url_in_browser};
 
 /// Integrity snapshot for one selective model artifact on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +59,7 @@ pub(crate) struct UiSnapshot {
     pub caps_hook_error: Option<String>,
     pub is_listening: bool,
     pub last_error: Option<String>,
+    pub update: UpdateUiState,
 }
 
 impl UiSnapshot {
@@ -92,6 +94,7 @@ impl UiSnapshot {
             caps_hook_error: None,
             is_listening: false,
             last_error: None,
+            update: UpdateUiState::for_headless(),
         }
     }
 }
@@ -115,6 +118,9 @@ pub(crate) enum AppCommand {
     ToggleMicTest,
     RefreshDevices,
     DownloadMissingModels,
+    CheckForUpdates,
+    InstallUpdate,
+    OpenReleaseUrl(String),
     Shutdown,
 }
 
@@ -126,6 +132,7 @@ pub(crate) struct AppBridge {
     bars: Arc<[Live<f32>; BAND_COUNT]>,
     mic_test_level: Arc<Live<f32>>,
     hud_caption: Arc<LiveText>,
+    update_progress: Arc<Live<f32>>,
 }
 
 impl AppBridge {
@@ -136,6 +143,7 @@ impl AppBridge {
             bars: Arc::new(std::array::from_fn(|_| Live::new(0.08))),
             mic_test_level: Arc::new(Live::new(0.0)),
             hud_caption: Arc::new(LiveText::new("")),
+            update_progress: Arc::new(Live::new(0.0)),
         };
         (bridge, cmd_rx)
     }
@@ -146,6 +154,7 @@ impl AppBridge {
             bars: Arc::new(std::array::from_fn(|_| Live::new(0.08))),
             mic_test_level: Arc::new(Live::new(0.0)),
             hud_caption: Arc::new(LiveText::new("")),
+            update_progress: Arc::new(Live::new(0.0)),
         }
     }
 
@@ -165,6 +174,10 @@ impl AppBridge {
 
     pub(crate) fn hud_caption(&self) -> Arc<LiveText> {
         Arc::clone(&self.hud_caption)
+    }
+
+    pub(crate) fn update_progress(&self) -> Arc<Live<f32>> {
+        Arc::clone(&self.update_progress)
     }
 }
 
@@ -194,6 +207,11 @@ pub(crate) fn load_initial_snapshot() -> UiSnapshot {
         }
     };
 
+    let update = UpdateUiState::initial(
+        settings.auto_check_updates,
+        std::env::current_exe().ok().as_deref(),
+    );
+
     UiSnapshot {
         models_dir: paths.models_dir.display().to_string(),
         settings,
@@ -209,6 +227,7 @@ pub(crate) fn load_initial_snapshot() -> UiSnapshot {
         caps_hook_error: None,
         is_listening: false,
         last_error: None,
+        update,
     }
 }
 
@@ -220,6 +239,8 @@ enum OrchestratorEvent {
     FocusReady(FocusTarget),
     DeliveryFailed(String),
     TimerWake,
+    UpdaterWake,
+    UpdaterProgressTick,
     DownloadProgress {
         status: String,
         model_statuses: Vec<ModelFileStatus>,
@@ -402,6 +423,68 @@ impl MeterPump {
     }
 }
 
+struct UpdateProgressState {
+    active: bool,
+    shutdown: bool,
+}
+
+struct UpdateProgressTicker {
+    state: Arc<(Mutex<UpdateProgressState>, Condvar)>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl UpdateProgressTicker {
+    fn spawn(orch_tx: Sender<OrchestratorEvent>) -> Self {
+        let state = Arc::new((
+            Mutex::new(UpdateProgressState {
+                active: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let shared = Arc::clone(&state);
+        let worker = thread::Builder::new()
+            .name("winflow-update-prog".to_owned())
+            .spawn(move || {
+                let (lock, cv) = &*shared;
+                let mut guard = lock.lock().expect("update progress mutex");
+                while !guard.shutdown {
+                    if !guard.active {
+                        guard = cv.wait(guard).expect("update progress wait");
+                        continue;
+                    }
+                    drop(guard);
+                    let _ = orch_tx.send(OrchestratorEvent::UpdaterProgressTick);
+                    thread::sleep(Duration::from_millis(120));
+                    guard = lock.lock().expect("update progress mutex");
+                }
+            })
+            .ok();
+        Self { state, worker }
+    }
+
+    fn set_active(&self, active: bool) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().expect("update progress mutex");
+        if guard.active != active {
+            guard.active = active;
+            cv.notify_one();
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().expect("update progress mutex");
+        guard.shutdown = true;
+        guard.active = false;
+        cv.notify_all();
+        drop(guard);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Spawns the live Win-Flow orchestrator thread and all supporting worker threads.
 pub(crate) fn start_orchestrator(
     bridge: AppBridge,
@@ -458,7 +541,7 @@ fn run_orchestrator(
 
     // Install Caps Lock global keyboard hook on Windows.
     #[cfg(target_os = "windows")]
-    let caps_hook: Option<CapsHook> = {
+    let mut caps_hook: Option<CapsHook> = {
         let (hook_tx, hook_rx) = mpsc::channel();
         match CapsHook::install(hook_tx) {
             Ok(hook) => {
@@ -509,6 +592,19 @@ fn run_orchestrator(
     let meter = Arc::new(AudioMeter::new());
     let mut meter_pump = MeterPump::spawn(Arc::clone(&meter), bridge.bars(), bridge.mic_test_level());
     let mut timer = TimerWakeup::spawn(orch_tx.clone(), epoch);
+    let mut update_ticker = UpdateProgressTicker::spawn(orch_tx.clone());
+
+    let updater_wake_tx = orch_tx.clone();
+    let mut updater = UpdaterHost::start(
+        paths.root.join("updates"),
+        snap.settings.auto_check_updates,
+        Arc::new(move || {
+            let _ = updater_wake_tx.send(OrchestratorEvent::UpdaterWake);
+        }),
+    );
+    snap.update = updater.state().clone();
+    bridge.update_progress().set(snap.update.progress_ratio());
+    update_ticker.set_active(updater.is_downloading());
 
     let active_asr_session_id = Arc::new(AtomicU64::new(0));
     let mut next_session_id: u64 = 1;
@@ -537,6 +633,7 @@ fn run_orchestrator(
                 AppCommand::OpenDashboard => {
                     app_handle.open();
                     app_handle.focus();
+                    updater.set_app_focused(true);
                 }
                 AppCommand::SetLanguage(lang) => {
                     if snap.settings.language != lang {
@@ -579,6 +676,7 @@ fn run_orchestrator(
                     let prev_low_ram = snap.settings.low_ram_mode;
                     let prev_hud_pos = snap.settings.hud_position;
                     let prev_gpu_pref = snap.settings.gpu_preference;
+                    let prev_auto_check = snap.settings.auto_check_updates;
 
                     next.hold_threshold_ms = next.hold_threshold_ms.clamp(120, 1200);
                     next.toast_duration_ms = next.toast_duration_ms.clamp(800, 6000);
@@ -586,6 +684,10 @@ fn run_orchestrator(
 
                     if next.launch_at_login != prev_autostart {
                         let _ = win32_tx.send(Win32Job::SetAutostart(next.launch_at_login));
+                    }
+                    if next.auto_check_updates != prev_auto_check {
+                        updater.set_auto_check_enabled(next.auto_check_updates);
+                        snap.update = updater.state().clone();
                     }
                     if next.gpu_preference != prev_gpu_pref {
                         apply_gpu_preference(next.gpu_preference);
@@ -709,6 +811,32 @@ fn run_orchestrator(
                             .spawn(move || download_missing_models_worker(&models_dir, tx));
                     }
                 }
+                AppCommand::CheckForUpdates => {
+                    if updater.check_now() {
+                        snap.update = updater.state().clone();
+                        bridge.update_progress().set(snap.update.progress_ratio());
+                        snapshot_dirty = true;
+                    }
+                }
+                AppCommand::InstallUpdate => {
+                    if machine.is_busy() || snap.downloading_models {
+                        snap.last_error = Some(
+                            "Finish active dictation or model download before restarting to update."
+                                .to_owned(),
+                        );
+                        snapshot_dirty = true;
+                    } else if updater.install_now() {
+                        snap.update = updater.state().clone();
+                        bridge.update_progress().set(snap.update.progress_ratio());
+                        snapshot_dirty = true;
+                    }
+                }
+                AppCommand::OpenReleaseUrl(url) => {
+                    if let Err(err) = open_release_url_in_browser(&url) {
+                        snap.last_error = Some(err);
+                        snapshot_dirty = true;
+                    }
+                }
             },
 
             #[cfg(target_os = "windows")]
@@ -820,6 +948,15 @@ fn run_orchestrator(
                         &snap.dictionary,
                     ),
                 );
+            }
+
+            OrchestratorEvent::UpdaterWake | OrchestratorEvent::UpdaterProgressTick => {
+                if updater.poll() {
+                    snap.update = updater.state().clone();
+                    bridge.update_progress().set(snap.update.progress_ratio());
+                    snapshot_dirty = true;
+                }
+                update_ticker.set_active(updater.is_downloading());
             }
 
             OrchestratorEvent::DownloadProgress {
@@ -1005,9 +1142,49 @@ fn run_orchestrator(
         if snapshot_dirty {
             push_ui_snapshot(&app_handle, &snap);
         }
+
+        if let Some(attempt) = updater.pending_quit_consent() {
+            if machine.is_busy() || snap.downloading_models {
+                updater.defer_quit(attempt);
+                snap.update = updater.state().clone();
+                push_ui_snapshot(&app_handle, &snap);
+            } else {
+                // Flush persistent JSON state and stop active hooks/audio/tray cleanly before
+                // handing off to `--apply-update --relaunch`.
+                let _ = save_json_pretty(&paths.config_file, &snap.settings);
+                let _ = save_json_pretty(&paths.history_file, &snap.history);
+                let _ = save_json_pretty(&paths.dictionary_file, &snap.dictionary);
+                update_ticker.set_active(false);
+                meter_pump.set_dictation_active(false);
+                meter_pump.set_test_active(false);
+                audio_pump_running.store(false, Ordering::Release);
+                if let Some(cap) = audio_capture.take() {
+                    cap.stop();
+                }
+                if let Some(cap) = mic_test_capture.take() {
+                    cap.stop();
+                }
+                #[cfg(target_os = "windows")]
+                if let Some(hook) = caps_hook.take() {
+                    hook.stop();
+                }
+                updater.approve_quit(attempt);
+                let _ = updater.poll();
+                snap.update = updater.state().clone();
+                push_ui_snapshot(&app_handle, &snap);
+            }
+        }
+
+        if updater.take_handoff_quit() {
+            drop(tray_slot.lock().expect("tray mutex").take());
+            app_handle.quit();
+            break;
+        }
     }
 
     // Orderly teardown on quit.
+    update_ticker.shutdown();
+    updater.shutdown();
     meter_pump.shutdown();
     timer.shutdown();
     audio_pump_running.store(false, Ordering::Release);
@@ -1018,7 +1195,7 @@ fn run_orchestrator(
         cap.stop();
     }
     #[cfg(target_os = "windows")]
-    if let Some(hook) = caps_hook {
+    if let Some(hook) = caps_hook.take() {
         hook.stop();
     }
     drop(win32_tx);

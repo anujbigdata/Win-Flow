@@ -14,6 +14,7 @@ use crate::ui::widgets::{
     grouped_card, hairline, page_column, page_header, section_kicker, setting_row,
     setting_toggle_row, status_pill,
 };
+use crate::updater::{RELEASE_PAGE_URL, UpdatePhase};
 
 pub(crate) fn view(
     s: &DashboardState,
@@ -351,6 +352,8 @@ pub(crate) fn view(
             |s| s.update_settings(|c| c.launch_at_login = !c.launch_at_login),
         ));
 
+    let updates_card = build_updates_card(s, p, kit);
+
     col()
         .key("settings-scroll")
         .w_full()
@@ -364,8 +367,14 @@ pub(crate) fn view(
                 .child(page_header(
                     p,
                     "Settings",
-                    "Caps Lock behavior, text delivery, WASAPI audio, GPU selection, and appearance.",
+                    "Caps Lock behavior, text delivery, WASAPI audio, GPU selection, appearance, and updates.",
                 ))
+                .child(
+                    col()
+                        .gap(space::S2)
+                        .child(section_kicker(p, "App & Updates"))
+                        .child(updates_card),
+                )
                 .child(
                     col()
                         .gap(space::S2)
@@ -397,6 +406,220 @@ pub(crate) fn view(
                         .child(system_card),
                 ),
         )
+}
+
+fn build_updates_card(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
+    let upd = &s.snapshot.update;
+    let cfg = &s.snapshot.settings;
+    let busy_guard = s.snapshot.is_listening || s.snapshot.downloading_models;
+
+    let edition = if upd.is_portable {
+        "Portable edition"
+    } else {
+        "Installed edition"
+    };
+    let title = format!("Win-Flow v{} · {edition}", upd.current_version);
+
+    let (subtitle, control) = match &upd.phase {
+        UpdatePhase::Disabled { reason } => (
+            reason.clone(),
+            Button::new("View Releases")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut DashboardState| {
+                    s.send(AppCommand::OpenReleaseUrl(RELEASE_PAGE_URL.to_owned()))
+                })
+                .build(kit),
+        ),
+        UpdatePhase::Idle => (
+            "Signed background updates keep Win-Flow current from GitHub Releases.".to_owned(),
+            Button::new("Check for Updates")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut DashboardState| s.send(AppCommand::CheckForUpdates))
+                .build(kit),
+        ),
+        UpdatePhase::Checking => (
+            "Checking GitHub Releases for a verified newer release...".to_owned(),
+            status_pill(p.accent, "Checking...".to_owned(), p.accent_soft, p.accent),
+        ),
+        UpdatePhase::Downloading { version } => {
+            let sub = match upd.progress_caption() {
+                Some(caption) => format!("Downloading v{version} · {caption}"),
+                None => format!("Downloading and verifying Win-Flow v{version}..."),
+            };
+            (
+                sub,
+                status_pill(
+                    p.accent,
+                    format!("Downloading v{version}"),
+                    p.accent_soft,
+                    p.accent,
+                ),
+            )
+        }
+        UpdatePhase::Ready { version } => {
+            let sub = if busy_guard {
+                format!("Win-Flow v{version} verified — finish dictation or model download to restart.")
+            } else {
+                format!("Win-Flow v{version} is downloaded, verified, and staged for launch.")
+            };
+            let btn = Button::new("Restart to Update")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .disabled(busy_guard)
+                .on_press(|s: &mut DashboardState| s.send(AppCommand::InstallUpdate))
+                .build(kit);
+            (sub, btn)
+        }
+        UpdatePhase::Installed { version } => {
+            let btn = Button::new("Restart Now")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .disabled(busy_guard)
+                .on_press(|s: &mut DashboardState| s.send(AppCommand::InstallUpdate))
+                .build(kit);
+            (
+                format!("Win-Flow v{version} is already installed — restart to switch to it."),
+                btn,
+            )
+        }
+        UpdatePhase::Restarting { version } => (
+            format!("Applying Win-Flow v{version} and relaunching cleanly..."),
+            status_pill(p.accent, "Restarting...".to_owned(), p.accent_soft, p.accent),
+        ),
+        UpdatePhase::UpToDate => (
+            "You are running the latest verified release.".to_owned(),
+            row()
+                .gap(space::S2)
+                .center_y()
+                .child(status_pill(
+                    p.success,
+                    "Up to date".to_owned(),
+                    p.surface_subtle,
+                    p.theme.text,
+                ))
+                .child(
+                    Button::new("Check Again")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut DashboardState| s.send(AppCommand::CheckForUpdates))
+                        .build(kit),
+                ),
+        ),
+        UpdatePhase::DownloadRequired { version, url } => {
+            let target_url = url.clone();
+            (
+                format!(
+                    "Win-Flow v{version} is available. This folder is read-only — download the installer directly."
+                ),
+                Button::new("Download Update")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut DashboardState| {
+                        s.send(AppCommand::OpenReleaseUrl(target_url.clone()))
+                    })
+                    .build(kit),
+            )
+        }
+        UpdatePhase::Error { message } => (
+            message.clone(),
+            Button::new("Retry Check")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut DashboardState| s.send(AppCommand::CheckForUpdates))
+                .build(kit),
+        ),
+    };
+
+    let mut card =
+        grouped_card(p, "settings-updates-card").child(setting_row(p, "update-status-row", &title, &subtitle, control));
+
+    if matches!(
+        upd.phase,
+        UpdatePhase::Downloading { .. } | UpdatePhase::Restarting { .. }
+    ) {
+        card = card.child(
+            col()
+                .key("update-progress-wrap")
+                .w_full()
+                .pb(12.0)
+                .child(
+                    el().key("update-progress-track")
+                        .w_full()
+                        .h(6.0)
+                        .radius(3.0)
+                        .fill(p.hairline_strong)
+                        .child(
+                            el().key("update-progress-fill")
+                                .w_full()
+                                .h_full()
+                                .radius(3.0)
+                                .origin(0.0, 0.5)
+                                .fill(p.accent)
+                                .live_w_frac(&*s.bridge.update_progress()),
+                        ),
+                ),
+        );
+    }
+
+    if let Some(ref notes) = upd.notes
+        && matches!(
+            upd.phase,
+            UpdatePhase::Downloading { .. }
+                | UpdatePhase::Ready { .. }
+                | UpdatePhase::DownloadRequired { .. }
+                | UpdatePhase::Installed { .. }
+                | UpdatePhase::Restarting { .. }
+        )
+    {
+        let trimmed = notes.trim();
+        let preview = if trimmed.chars().count() > 360 {
+            let cut: String = trimmed.chars().take(357).collect();
+            format!("{cut}...")
+        } else {
+            trimmed.to_owned()
+        };
+        card = card.child(
+            col()
+                .key("update-notes-wrap")
+                .w_full()
+                .pb(12.0)
+                .child(
+                    col()
+                        .key("update-notes-box")
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .gap(4.0)
+                        .radius(radius::MD)
+                        .fill(p.surface_subtle)
+                        .border(1.0, p.hairline)
+                        .child(
+                            text("Release notes")
+                                .font(TextStyle::new(11.0, 600.0).lh(14.0))
+                                .color(p.theme.text_secondary),
+                        )
+                        .child(
+                            text(preview)
+                                .font(TextStyle::new(12.0, 400.0).lh(17.0))
+                                .color(p.theme.text)
+                                .wrap()
+                                .w_full(),
+                        ),
+                ),
+        );
+    }
+
+    card.child(hairline(p, "upd-sep-1")).child(setting_toggle_row(
+        p,
+        kit,
+        "auto-updates-row",
+        "Automatic background updates",
+        "Silently downloads and verifies new releases on launch so you can restart in one click.",
+        cfg.auto_check_updates,
+        |s| s.update_settings(|c| c.auto_check_updates = !c.auto_check_updates),
+    ))
 }
 
 fn mic_choice_row(

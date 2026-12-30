@@ -9,6 +9,7 @@ mod gpu;
 mod theme;
 mod tray;
 mod ui;
+mod updater;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,9 +49,50 @@ fn is_headless_invocation() -> bool {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn winflow_product_spec() -> rune_update::win_install::product::ProductSpec {
+    use rune_update::win_install::product::ProductSpec;
+
+    let data_root = winflow_core::AppPaths::resolve_default().root;
+    ProductSpec::new(
+        "Win-Flow",
+        "com.winflow.app",
+        "winflow-app.exe",
+        env!("CARGO_PKG_VERSION"),
+    )
+    .with_publisher("Win-Flow Contributors")
+    .with_homepage("https://github.com/anujbigdata/Win-Flow")
+    .with_scheme("winflow")
+    .with_app_artifact("winflow", "winflow-app")
+    .with_protected_data_dirs(vec![data_root])
+}
+
+#[cfg(target_os = "windows")]
+fn handle_windows_update_apply_flags() {
+    use rune_update::win_install::ui::InstallUiText;
+    use rune_update::windows::run_if_asked_with_ui;
+    use rune_update::windows::supervisor::SupervisorConfig;
+
+    let ui_text = InstallUiText::default().title("Win-Flow Update");
+    run_if_asked_with_ui(
+        || {
+            // Only attach ProductSpec when installed via setup.exe (`install.json` present) so
+            // portable `.zip` directories self-update purely in place without touching Registry.
+            let is_installed = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|dir| dir.join("install.json").is_file()))
+                .unwrap_or(false);
+            SupervisorConfig {
+                product: is_installed.then(winflow_product_spec),
+                ..Default::default()
+            }
+        },
+        ui_text,
+    );
+}
+
+#[cfg(target_os = "windows")]
 fn handle_windows_installer_flags() {
     use rune_update::win_install::cli::{WinInstallHostOptions, run_if_asked_with_options};
-    use rune_update::win_install::product::ProductSpec;
     use rune_update::win_install::ui::InstallUiText;
 
     let ui_text = InstallUiText::default().title("Win-Flow Setup");
@@ -62,30 +104,30 @@ fn handle_windows_installer_flags() {
         }));
 
     run_if_asked_with_options(
-        || {
-            let data_root = winflow_core::AppPaths::resolve_default().root;
-            Some(
-                ProductSpec::new(
-                    "Win-Flow",
-                    "com.winflow.app",
-                    "winflow-app.exe",
-                    env!("CARGO_PKG_VERSION"),
-                )
-                .with_publisher("Win-Flow Contributors")
-                .with_homepage("https://github.com/anujbigdata/Win-Flow")
-                .with_scheme("winflow")
-                .with_app_artifact("winflow", "winflow-app")
-                .with_protected_data_dirs(vec![data_root]),
-            )
-        },
+        || Some(winflow_product_spec()),
         || Some(winflow_core::AppPaths::resolve_default().root),
         options,
     );
 }
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .and_then(|a| a.into_string().ok())
+        .as_deref()
+        == Some("--version")
+    {
+        use std::io::Write as _;
+        println!("Win-Flow {} (stable)", env!("CARGO_PKG_VERSION"));
+        let _ = std::io::stdout().flush();
+        return;
+    }
+
     #[cfg(target_os = "windows")]
-    handle_windows_installer_flags();
+    {
+        handle_windows_update_apply_flags();
+        handle_windows_installer_flags();
+    }
 
     let headless = is_headless_invocation();
     let background = !headless && std::env::args().any(|a| a == "--background");
@@ -204,7 +246,9 @@ mod tests {
                 "home" => assert_eq!(state.tab, NavTab::Home),
                 "languages" => assert_eq!(state.tab, NavTab::Languages),
                 "dictionary" => assert_eq!(state.tab, NavTab::Dictionary),
-                "settings" => assert_eq!(state.tab, NavTab::Settings),
+                "settings" | "settings-update-ready" | "settings-downloading" => {
+                    assert_eq!(state.tab, NavTab::Settings)
+                }
                 other => panic!("unexpected app scene: {other}"),
             }
             assert!(!state.snapshot.history.entries.is_empty());

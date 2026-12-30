@@ -27,3 +27,6 @@
 .idea/
 Thumbs.db
 .DS_Store
+
+# Signing keys & local secrets (never commit private seeds)
+*.key

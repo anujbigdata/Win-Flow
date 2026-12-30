@@ -187,6 +187,8 @@ pub struct AppSettings {
     pub launch_at_login: bool,
     #[serde(default = "default_max_history_entries")]
     pub max_history_entries: usize,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -211,6 +213,7 @@ impl Default for AppSettings {
             low_ram_mode: false,
             launch_at_login: false,
             max_history_entries: default_max_history_entries(),
+            auto_check_updates: true,
         }
     }
 }
@@ -251,6 +254,7 @@ mod tests {
         assert_eq!(parsed.hold_threshold_ms, 280);
         assert!(parsed.restore_clipboard_after_paste);
         assert!(!parsed.paste_in_unrecognized_apps);
+        assert!(parsed.auto_check_updates);
         assert!(parsed.upgrade_legacy());
         assert_eq!(parsed.language, LanguageMode::Hinglish);
         assert_eq!(parsed.config_version, CURRENT_CONFIG_VERSION);

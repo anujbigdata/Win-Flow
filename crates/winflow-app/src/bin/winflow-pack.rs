@@ -1,6 +1,18 @@
-//! Pure-Rust Windows release bundler for Win-Flow:
-//! produces `Win-Flow-v<version>-windows-x86_64-setup.exe` (`RNWINSETUP_V1` overlay via
-//! `rune-update`), `Win-Flow-v<version>-windows-x86_64.zip` (portable ZIP), and `SHA256SUMS.txt`.
+//! Pure-Rust Windows release bundler & Ed25519 manifest signer for Win-Flow.
+//!
+//! Usage:
+//!   winflow-pack [options]                 Pack setup.exe, portable .zip, SHA256SUMS.txt (+ optional signed latest.json)
+//!   winflow-pack keygen --out <seed-file>  Generate an Ed25519 signing seed & print public key
+//!
+//! Options for pack:
+//!   --sequence <u64>           Monotonic release sequence (default: 1)
+//!   --notes <text>             Inline release notes for latest.json
+//!   --notes-file <path>        UTF-8 release notes file for latest.json
+//!   --url-base <url>           Download base URL (default: GitHub Releases download URL for v<version>)
+//!   --key-env <VAR>            Env var holding base64 32-byte Ed25519 seed (default if set: WINFLOW_UPDATE_SIGNING_KEY)
+//!   --key-file <path>          Path to file holding base64 32-byte Ed25519 seed
+//!   --manifest                 Write latest.json even without a signing key (unsigned; requires key if signing wanted)
+//!   --out-dir <dir>            Output directory (default: target/bundle)
 
 #![forbid(unsafe_code)]
 
@@ -22,18 +34,27 @@ fn main() {
 mod windows_pack {
     use std::fs;
     use std::io::Write as _;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use flate2::Compression;
     use flate2::write::DeflateEncoder;
+    use rune_update::model::Checksum;
+    use rune_update::packaging::manifest::{
+        ManifestBuildInput, TargetArtifactInput, build_and_sign_manifest, generate_keypair,
+        sha256_reader,
+    };
     use rune_update::win_install::cli::WIN_INSTALL_MARKER;
     use rune_update::win_install::overlay::{
         SetupMeta, append_overlay, extract_zip_bytes, peek_overlay_from_path,
         verify_overlay_payload_at_path,
     };
     use rune_update::win_install::product::ProductSpec;
+    use rune_update::zeroize::Zeroizing;
     use winflow_asr::catalog::sha256_hex;
+
+    const DEFAULT_GITHUB_RELEASES_DL_BASE: &str =
+        "https://github.com/anujbigdata/Win-Flow/releases/download";
 
     const ZIP_LFH_SIG: u32 = 0x0403_4b50;
     const ZIP_CDH_SIG: u32 = 0x0201_4b50;
@@ -49,8 +70,8 @@ mod windows_pack {
     const MODE_FILE_ZIP: u32 = 0o100644;
 
     const PORTABLE_README: &str = "\
-Win-Flow v0.1.0 — Offline Windows Voice Dictation (English · Hindi · Hinglish)
-=============================================================================
+Win-Flow — Offline Windows Voice Dictation (English · Hindi · Hinglish)
+======================================================================
 
 Quick Start (Portable Edition)
 ------------------------------
@@ -63,9 +84,7 @@ Quick Start (Portable Edition)
    `Esc` cancels).
 4. Dictated text pastes automatically into any open editor, or copies to your
    clipboard with a notification toast when no input field is focused.
-
-Want Start Menu shortcuts & Add/Remove Programs uninstall support?
-Download `Win-Flow-v0.1.0-windows-x86_64-setup.exe` from the GitHub Release.
+5. Future updates can be checked and applied automatically from Settings.
 ";
 
     struct ZipEntry<'a> {
@@ -74,7 +93,211 @@ Download `Win-Flow-v0.1.0-windows-x86_64-setup.exe` from the GitHub Release.
         executable: bool,
     }
 
+    struct PackOptions {
+        sequence: u64,
+        notes: Option<String>,
+        url_base: Option<String>,
+        key_env: Option<String>,
+        key_file: Option<PathBuf>,
+        out_dir: Option<PathBuf>,
+        write_manifest: bool,
+    }
+
     pub(super) fn run() -> Result<(), String> {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().map(String::as_str) == Some("keygen") {
+            return run_keygen(&args[1..]);
+        }
+        let opts = parse_pack_args(&args)?;
+        run_pack(opts)
+    }
+
+    fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
+        *idx += 1;
+        args.get(*idx)
+            .map(String::as_str)
+            .ok_or_else(|| format!("{flag} requires a value"))
+    }
+
+    fn run_keygen(args: &[String]) -> Result<(), String> {
+        let mut out_path: Option<PathBuf> = None;
+        let mut force = false;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--out" | "-o" => out_path = Some(PathBuf::from(next_arg(args, &mut i, "--out")?)),
+                "--force" => force = true,
+                other => return Err(format!("unknown keygen flag `{other}`")),
+            }
+            i += 1;
+        }
+        let out_path = out_path.ok_or_else(|| "keygen requires `--out <seed-file>`".to_owned())?;
+        if out_path.exists() && !force {
+            return Err(format!(
+                "refusing to overwrite existing key `{}` without --force",
+                out_path.display()
+            ));
+        }
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("creating key dir `{}`: {e}", parent.display()))?;
+        }
+
+        let kp = generate_keypair().map_err(|e| format!("keygen failed: {e}"))?;
+        let seed_b64 = kp.secret_key_base64();
+        let tmp = out_path.with_extension("tmp");
+        fs::write(&tmp, format!("{}\n", *seed_b64).as_bytes())
+            .map_err(|e| format!("writing key seed `{}`: {e}", tmp.display()))?;
+        fs::rename(&tmp, &out_path)
+            .map_err(|e| format!("installing key seed `{}`: {e}", out_path.display()))?;
+
+        println!("Saved Ed25519 private signing seed to {}", out_path.display());
+        println!("Public key (base64): {}", kp.public_key_base64());
+        println!("Public key (hex)   : {}", kp.public_key_hex());
+        println!("Public key [u8; 32]: {:?}", kp.public_key);
+        Ok(())
+    }
+
+    fn parse_pack_args(args: &[String]) -> Result<PackOptions, String> {
+        let mut opts = PackOptions {
+            sequence: 1,
+            notes: None,
+            url_base: None,
+            key_env: None,
+            key_file: None,
+            out_dir: None,
+            write_manifest: false,
+        };
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--sequence" => {
+                    let raw = next_arg(args, &mut i, "--sequence")?;
+                    opts.sequence = raw
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --sequence `{raw}`"))?;
+                }
+                "--notes" => {
+                    opts.notes = Some(next_arg(args, &mut i, "--notes")?.to_owned());
+                }
+                "--notes-file" => {
+                    let path = next_arg(args, &mut i, "--notes-file")?;
+                    let body = fs::read_to_string(path)
+                        .map_err(|e| format!("reading notes file `{path}`: {e}"))?;
+                    opts.notes = Some(body);
+                }
+                "--url-base" => {
+                    opts.url_base = Some(
+                        next_arg(args, &mut i, "--url-base")?
+                            .trim_end_matches('/')
+                            .to_owned(),
+                    );
+                }
+                "--key-env" => {
+                    opts.key_env = Some(next_arg(args, &mut i, "--key-env")?.to_owned());
+                    opts.write_manifest = true;
+                }
+                "--key-file" => {
+                    opts.key_file = Some(PathBuf::from(next_arg(args, &mut i, "--key-file")?));
+                    opts.write_manifest = true;
+                }
+                "--out-dir" | "-o" => {
+                    opts.out_dir = Some(PathBuf::from(next_arg(args, &mut i, "--out-dir")?));
+                }
+                "--manifest" => {
+                    opts.write_manifest = true;
+                }
+                other => return Err(format!("unknown pack flag `{other}`")),
+            }
+            i += 1;
+        }
+        if opts.key_env.is_some() && opts.key_file.is_some() {
+            return Err("pass either --key-env or --key-file, not both".to_owned());
+        }
+        Ok(opts)
+    }
+
+    fn load_signing_seed(opts: &PackOptions) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+        if let Some(ref path) = opts.key_file {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| format!("reading key file `{}`: {e}", path.display()))?;
+            return decode_seed_b64(&raw).map(Some);
+        }
+        let env_name = opts
+            .key_env
+            .as_deref()
+            .unwrap_or("WINFLOW_UPDATE_SIGNING_KEY");
+        match std::env::var(env_name) {
+            Ok(val) if !val.trim().is_empty() => decode_seed_b64(&val).map(Some),
+            Ok(_) | Err(_) if opts.key_env.is_some() => Err(format!(
+                "signing key env var `{env_name}` is unset or empty"
+            )),
+            Ok(_) | Err(_) => Ok(None),
+        }
+    }
+
+    fn decode_seed_b64(raw: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+        let cleaned: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = decode_base64(&cleaned)?;
+        if bytes.len() != 32 {
+            return Err(format!(
+                "expected 32-byte Ed25519 signing seed, got {} bytes",
+                bytes.len()
+            ));
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&bytes);
+        Ok(seed)
+    }
+
+    fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+        let bytes = input.as_bytes();
+        if !bytes.len().is_multiple_of(4) || bytes.is_empty() {
+            return Err("invalid base64 length".to_owned());
+        }
+        let decode_char = |b: u8| -> Result<u8, String> {
+            match b {
+                b'A'..=b'Z' => Ok(b - b'A'),
+                b'a'..=b'z' => Ok(b - b'a' + 26),
+                b'0'..=b'9' => Ok(b - b'0' + 52),
+                b'+' => Ok(62),
+                b'/' => Ok(63),
+                _ => Err(format!("invalid base64 byte: {}", b as char)),
+            }
+        };
+        let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+        for chunk in bytes.as_chunks::<4>().0 {
+            let pad = usize::from(chunk[2] == b'=') + usize::from(chunk[3] == b'=');
+            let a = decode_char(chunk[0])?;
+            let b = decode_char(chunk[1])?;
+            let c = if chunk[2] == b'=' {
+                0
+            } else {
+                decode_char(chunk[2])?
+            };
+            let d = if chunk[3] == b'=' {
+                0
+            } else {
+                decode_char(chunk[3])?
+            };
+            let triple = (u32::from(a) << 18)
+                | (u32::from(b) << 12)
+                | (u32::from(c) << 6)
+                | u32::from(d);
+            out.push((triple >> 16) as u8);
+            if pad < 2 {
+                out.push((triple >> 8) as u8);
+            }
+            if pad == 0 {
+                out.push(triple as u8);
+            }
+        }
+        Ok(out)
+    }
+
+    fn run_pack(opts: PackOptions) -> Result<(), String> {
         let workspace_root = find_workspace_root()?;
         let version = env!("CARGO_PKG_VERSION");
         let release_exe = workspace_root
@@ -113,13 +336,18 @@ Download `Win-Flow-v0.1.0-windows-x86_64-setup.exe` from the GitHub Release.
         let notif_bytes =
             fs::read(&notif_path).map_err(|e| format!("reading {}: {e}", notif_path.display()))?;
 
-        let bundle_dir = workspace_root.join("target").join("bundle");
+        let bundle_dir = opts
+            .out_dir
+            .clone()
+            .unwrap_or_else(|| workspace_root.join("target").join("bundle"));
         fs::create_dir_all(&bundle_dir)
             .map_err(|e| format!("creating {}: {e}", bundle_dir.display()))?;
 
         let stem = format!("Win-Flow-v{version}-windows-x86_64");
-        let setup_path = bundle_dir.join(format!("{stem}-setup.exe"));
-        let zip_path = bundle_dir.join(format!("{stem}.zip"));
+        let setup_filename = format!("{stem}-setup.exe");
+        let zip_filename = format!("{stem}.zip");
+        let setup_path = bundle_dir.join(&setup_filename);
+        let zip_path = bundle_dir.join(&zip_filename);
         let sums_path = bundle_dir.join("SHA256SUMS.txt");
 
         // 1. Build flat-root ZIP payload for RNWINSETUP_V1 installer overlay and round-trip verify.
@@ -157,7 +385,6 @@ Download `Win-Flow-v0.1.0-windows-x86_64-setup.exe` from the GitHub Release.
         fs::write(&setup_path, &exe_bytes)
             .map_err(|e| format!("writing {}: {e}", setup_path.display()))?;
 
-        // Verify written setup.exe back cleanly through rune-update's reader + SHA-256 verifier.
         let peeked = peek_overlay_from_path(&setup_path)?
             .ok_or_else(|| "setup.exe overlay footer not detected after write".to_owned())?;
         verify_overlay_payload_at_path(&setup_path, &peeked)?;
@@ -203,11 +430,7 @@ Download `Win-Flow-v0.1.0-windows-x86_64-setup.exe` from the GitHub Release.
         )
         .map_err(|e| format!("hashing portable zip: {e}"))?;
 
-        let sums_body = format!(
-            "{setup_sha}  {}\n{zip_sha}  {}\n",
-            setup_path.file_name().unwrap_or_default().to_string_lossy(),
-            zip_path.file_name().unwrap_or_default().to_string_lossy(),
-        );
+        let sums_body = format!("{setup_sha}  {setup_filename}\n{zip_sha}  {zip_filename}\n");
         fs::write(&sums_path, sums_body.as_bytes())
             .map_err(|e| format!("writing {}: {e}", sums_path.display()))?;
 
@@ -223,7 +446,66 @@ Download `Win-Flow-v0.1.0-windows-x86_64-setup.exe` from the GitHub Release.
         );
         println!("[checksums] {}", sums_path.display());
 
+        // 4. Emit Ed25519-signed latest.json when a signing key or --manifest is requested.
+        let signing_seed = load_signing_seed(&opts)?;
+        if opts.write_manifest || signing_seed.is_some() {
+            let base = opts
+                .url_base
+                .unwrap_or_else(|| format!("{DEFAULT_GITHUB_RELEASES_DL_BASE}/v{version}"));
+            let manifest_path = bundle_dir.join("latest.json");
+
+            let (zip_size, zip_checksum) = hash_file(&zip_path)?;
+            let (setup_size, setup_checksum) = hash_file(&setup_path)?;
+
+            let manifest_input = ManifestBuildInput {
+                app: "winflow".to_owned(),
+                artifact: "winflow-app".to_owned(),
+                channel: "stable".to_owned(),
+                sequence: opts.sequence,
+                version: version.to_owned(),
+                rollout_percent: 100,
+                required: false,
+                notes: opts.notes,
+                targets: vec![
+                    TargetArtifactInput {
+                        target_key: "windows-x86_64".to_owned(),
+                        url: format!("{base}/{zip_filename}"),
+                        size: zip_size,
+                        checksum: zip_checksum,
+                        patches: Vec::new(),
+                    },
+                    TargetArtifactInput {
+                        target_key: "windows-x64-setup".to_owned(),
+                        url: format!("{base}/{setup_filename}"),
+                        size: setup_size,
+                        checksum: setup_checksum,
+                        patches: Vec::new(),
+                    },
+                ],
+            };
+
+            let manifest_json = build_and_sign_manifest(
+                &manifest_input,
+                signing_seed.as_deref(),
+            )
+            .map_err(|e| format!("building latest.json: {e}"))?;
+            fs::write(&manifest_path, manifest_json.as_bytes())
+                .map_err(|e| format!("writing {}: {e}", manifest_path.display()))?;
+            println!(
+                "[manifest ] {} ({}signed, seq {})",
+                manifest_path.display(),
+                if signing_seed.is_some() { "Ed25519-" } else { "un" },
+                opts.sequence
+            );
+        }
+
         Ok(())
+    }
+
+    fn hash_file(path: &Path) -> Result<(u64, Checksum), String> {
+        let mut f =
+            fs::File::open(path).map_err(|e| format!("opening `{}`: {e}", path.display()))?;
+        sha256_reader(&mut f).map_err(|e| format!("hashing `{}`: {e}", path.display()))
     }
 
     fn find_workspace_root() -> Result<PathBuf, String> {
@@ -290,7 +572,6 @@ Download `Win-Flow-v0.1.0-windows-x86_64-setup.exe` from the GitHub Release.
             let lfh_offset =
                 u32::try_from(out.len()).map_err(|_| "zip archive exceeds 4 GiB offset")?;
 
-            // Local file header (30 bytes + name + payload)
             out.extend_from_slice(&ZIP_LFH_SIG.to_le_bytes());
             out.extend_from_slice(&ZIP_VERSION_NEEDED.to_le_bytes());
             out.extend_from_slice(&ZIP_FLAG_UTF8.to_le_bytes());
@@ -305,7 +586,6 @@ Download `Win-Flow-v0.1.0-windows-x86_64-setup.exe` from the GitHub Release.
             out.extend_from_slice(name_bytes);
             out.extend_from_slice(payload);
 
-            // Central directory header (46 bytes + name)
             let mode = if entry.executable {
                 MODE_EXEC_ZIP
             } else {
@@ -337,7 +617,6 @@ Download `Win-Flow-v0.1.0-windows-x86_64-setup.exe` from the GitHub Release.
         let count = u16::try_from(entries.len()).map_err(|_| "zip entry count > u16::MAX")?;
         out.extend_from_slice(&central);
 
-        // End of central directory (22 bytes)
         out.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());

@@ -1,7 +1,7 @@
 # PROGRESS.md — Win-Flow Build Tracker
 
 **Last Updated:** 2026-12-31  
-**Current Phase:** Windows Release `v0.1.0` (`setup.exe` + Portable `.zip`) Packaged & Published on GitHub
+**Current Phase:** OpenCode-Style Signed Auto-Updater + Automated GitHub Release Workflow Ready
 
 ---
 
@@ -69,6 +69,12 @@
 - [x] Modern minimalist UI audit & redesign across floating HUD (`hud.rs`), sidebar shell (`dashboard.rs`), palette (`theme.rs` + light-theme unchecked `Switch` contrast fix), shared primitives (`widgets.rs`), and all 4 views (`home.rs`, `languages.rs`, `dictionary.rs`, `settings.rs`)
 - [x] Release build (`cargo build --release -p winflow-app` -> `target/release/winflow-app.exe`, `53,816,320` B) & release headless-flag guard in `crates/winflow-app/src/main.rs`
 - [x] Pure-Rust Windows packaging via `rune-update` (`win-install`, `win-resources`, `assets/winflow.ico`, `assets/winflow.manifest`, `crates/winflow-app/src/bin/winflow-pack.rs`) producing verified `Win-Flow-v0.1.0-windows-x86_64-setup.exe` (`77,432,408` B) and portable `Win-Flow-v0.1.0-windows-x86_64.zip` (`23,143,841` B) + tag `v0.1.0` GitHub Release upload
+- [x] **OpenCode-Style Seamless Auto-Updater (`rune-update`):**
+  - Ed25519 keypair generation (`winflow-pack keygen`) stored safely outside repo (`%LOCALAPPDATA%\WinFlow\signing\release-ed25519.key`) + embedded public verifying key (`SignatureMode::Required`, monotonic `sequence`, SHA-256, `WindowsPublisherPolicy::Disabled`)
+  - Early `--version` (`Win-Flow <ver> (stable)`) and `--apply-update` supervisor hooks in `crates/winflow-app/src/main.rs` (preserves `%LOCALAPPDATA%\WinFlow\{models,config.json,history.json,dictionary.json}`, skips Uninstall registry keys for portable `.zip` directories)
+  - Background updater service in `crates/winflow-app/src/updater.rs` & orchestrator integration in `crates/winflow-app/src/bridge.rs` (silent download/staging, active dictation/model-download guard, orderly hook/audio/tray/ASR teardown on `"Restart to Update"`)
+  - Minimalist `App & Updates` UI section (`crates/winflow-app/src/ui/settings.rs`) & sidebar update badge (`crates/winflow-app/src/ui/dashboard.rs`), plus `AppSettings.auto_check_updates` persistence in `crates/winflow-core/src/config.rs`
+  - Extended `winflow-pack.rs` (`schema: 1` signed `latest.json`) and created `.github/workflows/release.yml` (`windows-latest`, builds `setup.exe` + `.zip` + `SHA256SUMS.txt` + signed `latest.json` on `v*` tags)
 - [ ] User interactive live-microphone QA across Desktop (clipboard fallback), Notepad, VS Code, Chrome, Terminal (Hindi, Hinglish, English, mixed multi-turn)
 
 ---
@@ -93,12 +99,13 @@
 | 2026-12-30 | Headless DX12 GPU & minimalist UI snapshots (`hud_listening_auto`, `dash_{home,home_light,languages,languages_light,dictionary,settings,settings_full,settings_light}.png`, `dash_settings.json`, `script_final.json`) | Exit 0 (`warnings: []`) | Selected `"NVIDIA GeForce GTX 1650" (wgpu; Dx12, DiscreteGpu): app adapter selector`; Settings shows `Detected: NVIDIA GeForce GTX 1650 (Dedicated) · AMD Radeon(TM) Graphics (Integrated)` |
 | 2026-12-30 | `cargo clippy --no-deps ... -- -D warnings`, `cargo test --workspace`, `cargo build --release -p winflow-app` | Exit 0 (0 clippy warnings; 67 unit + 2 doc tests passed) | `tinyasr` 32+2 (`0.09s`), `winflow-app` 4 (`0.31s`), `winflow-asr` 9 (`1.08s`), `winflow-audio` 4 (`0.00s`), `winflow-core` 14 (`0.01s`), `winflow-win32` 4 (`0.00s`); release `target/release/winflow-app.exe` (`53,816,320` B) |
 | 2026-12-31 | `cargo clippy --offline --no-deps ... -- -D warnings`, `cargo test --offline --workspace`, `cargo run --offline --release --bin winflow-pack` | Exit 0 (0 clippy warnings; 67 unit + 2 doc tests passed) | Built & SHA-256/ZIP-verified `Win-Flow-v0.1.0-windows-x86_64-setup.exe` (`77,432,408` B) and `Win-Flow-v0.1.0-windows-x86_64.zip` (`23,143,841` B) + `SHA256SUMS.txt` |
+| 2026-12-31 | Auto-updater build, clippy, UI snaps, & live sandbox `0.1.0 -> 0.1.1` swap | Exit 0 (0 clippy warnings; 73 unit + 2 doc tests passed; `warnings_count=0`) | Verified Settings dark/light snaps (`settings-update-ready`, `settings-downloading`, `settings`), `--version` pipe output (`Win-Flow 0.1.0 (stable)`), Ed25519/tamper/identity rejection tests, signed `latest.json` (`seq 1000`), and live sandboxed `0.1.0 -> 0.1.1` portable upgrade preserving `config.json` & `models/` |
 
 ---
 
 ## Next Resume Step
 
-Run live interactive QA on Windows with Dedicated-first GPU selection, the modern minimalist UI, and `Auto (All 3)` active:
-1. Close any existing `winflow-app.exe` tray instance, then run `.\target\release\winflow-app.exe` (or `cargo run --release -p winflow-app`).
-2. Confirm `Settings -> Graphics & GPU Rendering` shows `NVIDIA GeForce GTX 1650 · Dedicated` active with `Dedicated First` selected.
-3. Test speaking **English**, **Hindi**, **Hinglish**, and mixed multi-pause sentences across Notepad, VS Code, Chrome, Windows Terminal, and Desktop (clipboard fallback toast).
+Commit the auto-updater changes and cut your first auto-updatable release (`v0.1.1`):
+1. Commit changes (`git add ... && git commit`) and ensure `WINFLOW_UPDATE_SIGNING_KEY` secret is set on GitHub (`anujbigdata/Win-Flow`).
+2. To ship `v0.1.1` via `.github/workflows/release.yml`, bump `[workspace.package] version = "0.1.1"` in `Cargo.toml`, commit, then `git tag v0.1.1 && git push origin main --tags`.
+3. Optionally attach the signed `v0.1.0` `latest.json` + new `setup.exe`/`.zip` built from this commit so `v0.1.0` users auto-update directly to `v0.1.1` on launch.
