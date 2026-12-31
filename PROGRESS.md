@@ -176,3 +176,5 @@ Option C2 (`~16.5 MB` idle daemon RAM) and the full 38-pack TinyASR multi-langua
   - Updated `crates/winflow-app/src/ui/settings.rs` to keep all update/retry states inside the app (`UpToDate`, `Checking`, `Downloading`, `Ready`, `Restarting`, `Error`).
 - **Automated CI/CD Release Pipeline:**
   - Added `.github/workflows/release.yml` (tag `v*.*.*` trigger, tests, release build, `winflow-pack` bundling & Ed25519 signing using repository secret `WINFLOW_UPDATE_SIGNING_KEY`, GitHub Releases publishing).
+
+- **Release `v0.1.7`:** Bumped workspace version to `0.1.7` (`--sequence 1007`) and published installer, portable ZIP, `SHA256SUMS.txt`, and Ed25519-signed `latest.json`.

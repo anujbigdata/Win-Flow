@@ -34,8 +34,8 @@ Grab the latest build from [**GitHub Releases**](https://github.com/anujbigdata/
 
 | Package | Best for |
 | :--- | :--- |
-| `Win-Flow-v0.1.6-windows-x86_64-setup.exe` | Standard Windows install with Start Menu shortcuts & uninstaller |
-| `Win-Flow-v0.1.6-windows-x86_64.zip` | Portable folder — extract anywhere and run `winflow-app.exe` |
+| `Win-Flow-v0.1.7-windows-x86_64-setup.exe` | Standard Windows install with Start Menu shortcuts & uninstaller |
+| `Win-Flow-v0.1.7-windows-x86_64.zip` | Portable folder — extract anywhere and run `winflow-app.exe` |
 
 ---
 
@@ -64,7 +64,7 @@ cargo run -p winflow-app
 
 # Build release binary & installer/portable ZIP
 cargo build --release -p winflow-app --bin winflow-app --bin winflow-pack
-.\target\release\winflow-pack.exe --sequence 1006
+.\target\release\winflow-pack.exe --sequence 1007
 ```
 
 ## License
