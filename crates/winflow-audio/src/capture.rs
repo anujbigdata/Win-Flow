@@ -95,8 +95,9 @@ impl CaptureSession {
         );
         match AudioInputStream::open(primary_cfg) {
             Ok(stream) => Ok(Self { stream, meter }),
-            Err(AudioInputError::OpenFailed(_)) => {
-                // Retry at the endpoint's native mix rate & channels if shared-mode 16 kHz fails.
+            Err(AudioInputError::OpenFailed(_) | AudioInputError::DeviceNotFound(_)) => {
+                // Retry at the endpoint's native mix rate & channels, falling back to the
+                // system default microphone if a previously selected device is disconnected.
                 let devices = list_capture_devices();
                 let target = device_id
                     .and_then(|id| devices.iter().find(|d| d.id == id))

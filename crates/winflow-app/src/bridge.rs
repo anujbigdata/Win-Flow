@@ -335,6 +335,10 @@ pub(crate) enum OrchestratorEvent {
     Hook(HookEvent),
     #[cfg(target_os = "windows")]
     ChildUiDisconnected,
+    AudioCaptureReady {
+        gen_id: u64,
+        result: Result<(CaptureSession, Receiver<Vec<f32>>), String>,
+    },
     Asr(AsrWorkerEvent),
     FocusReady(FocusTarget),
     DeliveryFallback(String),
@@ -791,10 +795,12 @@ fn run_orchestrator_inner(
     update_ticker.set_active(updater.is_downloading());
 
     let active_asr_session_id = Arc::new(AtomicU64::new(0));
+    let audio_open_gen = Arc::new(AtomicU64::new(0));
     let mut next_session_id: u64 = 1;
     let mut audio_capture: Option<CaptureSession> = None;
     let mut mic_test_capture: Option<CaptureSession> = None;
     let mut audio_pump_running = Arc::new(AtomicBool::new(false));
+    let mut caps_down_anchor: Option<(u32, u64)> = None;
     let _ = &audio_pump_running;
 
     let mut machine = DictationMachine::new(snap.settings.clone());
@@ -1313,7 +1319,7 @@ fn run_orchestrator_inner(
             OrchestratorEvent::Hook(hook_ev) => {
                 let now_ms = elapsed_ms(epoch);
                 match hook_ev {
-                    HookEvent::CapsDown { .. } => {
+                    HookEvent::CapsDown { timestamp_ms } => {
                         if !snap.settings.onboarding_completed {
                             snap.caps_test_detected = true;
                             snapshot_dirty = true;
@@ -1330,16 +1336,25 @@ fn run_orchestrator_inner(
                             snap.mic_test_active = false;
                             snapshot_dirty = true;
                         }
+                        if !machine.is_listening() {
+                            caps_down_anchor = Some((timestamp_ms as u32, now_ms));
+                        }
                         effects.extend(
                             machine.step(MachineInput::CapsDown { now_ms }, &snap.dictionary),
                         );
                     }
-                    HookEvent::CapsUp { .. } => {
+                    HookEvent::CapsUp { timestamp_ms } => {
+                        let up_now_ms =
+                            resolve_caps_up_machine_ms(caps_down_anchor.take(), timestamp_ms, now_ms);
                         effects.extend(
-                            machine.step(MachineInput::CapsUp { now_ms }, &snap.dictionary),
+                            machine.step(
+                                MachineInput::CapsUp { now_ms: up_now_ms },
+                                &snap.dictionary,
+                            ),
                         );
                     }
                     HookEvent::CancelEsc { .. } => {
+                        caps_down_anchor = None;
                         effects.extend(
                             machine.step(MachineInput::CancelKey { now_ms }, &snap.dictionary),
                         );
@@ -1355,6 +1370,37 @@ fn run_orchestrator_inner(
                     bridge.mic_test_level().set(0.0);
                     snap.mic_test_active = false;
                     snapshot_dirty = true;
+                }
+            }
+
+            OrchestratorEvent::AudioCaptureReady { gen_id, result } => {
+                if gen_id != audio_open_gen.load(Ordering::Acquire) || !machine.is_listening() {
+                    if let Ok((cap, _)) = result {
+                        cap.stop();
+                    }
+                    continue;
+                }
+                match result {
+                    Ok((cap, chunk_rx)) => {
+                        let pump_flag = Arc::new(AtomicBool::new(true));
+                        audio_pump_running = Arc::clone(&pump_flag);
+                        let sid_ref = Arc::clone(&active_asr_session_id);
+                        spawn_audio_chunk_pump(chunk_rx, pump_flag, sid_ref, asr.as_ref());
+                        audio_capture = Some(cap);
+                        meter_pump.set_dictation_active(true);
+                    }
+                    Err(msg) => {
+                        meter_pump.set_dictation_active(false);
+                        snap.last_error = Some(msg.clone());
+                        snapshot_dirty = true;
+                        effects.extend(machine.step(
+                            MachineInput::AsrFailed {
+                                message: msg,
+                                now_ms: elapsed_ms(epoch),
+                            },
+                            &snap.dictionary,
+                        ));
+                    }
                 }
             }
 
@@ -1561,58 +1607,36 @@ fn run_orchestrator_inner(
                         cap.stop();
                     }
                     audio_pump_running.store(false, Ordering::Release);
-                    let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<f32>>();
-                    match CaptureSession::start(
-                        snap.settings.selected_mic_id.as_deref(),
-                        chunk_tx,
-                        Arc::clone(&meter),
-                    ) {
-                        Ok(cap) => {
-                            let pump_flag = Arc::new(AtomicBool::new(true));
-                            audio_pump_running = Arc::clone(&pump_flag);
-                            let sid_ref = Arc::clone(&active_asr_session_id);
-                            let asr_clone = asr.as_ref().map(|_| orch_tx.clone());
-                            let _ = asr_clone;
-                            // Forward chunks while recording directly via channel? Actually spawn pump:
-                            // `AsrEngine` isn't Clone, so pass through `asr` via a helper or `Sender<AsrCommand>`.
-                            // Wait: instead of cloning AsrEngine, let's route audio through `audio_forward_tx`:
-                            spawn_audio_chunk_pump(
-                                chunk_rx,
-                                pump_flag,
-                                sid_ref,
-                                asr.as_ref(),
-                            );
-                            audio_capture = Some(cap);
-                            meter_pump.set_dictation_active(true);
-                        }
-                        Err(err) => {
-                            meter_pump.set_dictation_active(false);
-                            let msg = err.to_string();
-                            snap.last_error = Some(msg.clone());
-                            snapshot_dirty = true;
-                            let fail_effects = machine.step(
-                                MachineInput::AsrFailed {
-                                    message: msg,
-                                    now_ms: elapsed_ms(epoch),
-                                },
-                                &snap.dictionary,
-                            );
-                            for fail_eff in fail_effects {
-                                if let MachineEffect::HudChanged(pres) = fail_eff {
-                                    prev_hud_visible = update_hud(
-                                        &hud_sink,
-                                        &bridge,
-                                        pres,
-                                        prev_hud_visible,
-                                    );
-                                } else if let MachineEffect::ScheduleWakeAt(due) = fail_eff {
-                                    timer.schedule(due);
+                    let my_gen = audio_open_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    let open_gen_ref = Arc::clone(&audio_open_gen);
+                    let mic_id = snap.settings.selected_mic_id.clone();
+                    let meter_ref = Arc::clone(&meter);
+                    let tx = orch_tx.clone();
+                    let _ = thread::Builder::new()
+                        .name("winflow-audio-open".to_owned())
+                        .spawn(move || {
+                            let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<f32>>();
+                            let res = CaptureSession::start(
+                                mic_id.as_deref(),
+                                chunk_tx,
+                                meter_ref,
+                            )
+                            .map(|cap| (cap, chunk_rx))
+                            .map_err(|e| e.to_string());
+                            if open_gen_ref.load(Ordering::Acquire) != my_gen {
+                                if let Ok((cap, _)) = res {
+                                    cap.stop();
                                 }
+                                return;
                             }
-                        }
-                    }
+                            let _ = tx.send(OrchestratorEvent::AudioCaptureReady {
+                                gen_id: my_gen,
+                                result: res,
+                            });
+                        });
                 }
                 MachineEffect::StopAudioCapture => {
+                    audio_open_gen.fetch_add(1, Ordering::AcqRel);
                     meter_pump.set_dictation_active(false);
                     audio_pump_running.store(false, Ordering::Release);
                     if let Some(cap) = audio_capture.take() {
@@ -1633,6 +1657,7 @@ fn run_orchestrator_inner(
                     }
                 }
                 MachineEffect::CancelAsrSession => {
+                    audio_open_gen.fetch_add(1, Ordering::AcqRel);
                     let sid = active_asr_session_id.swap(0, Ordering::AcqRel);
                     if sid != 0
                         && let Some(engine) = &asr
@@ -1703,6 +1728,7 @@ fn run_orchestrator_inner(
                 update_ticker.set_active(false);
                 meter_pump.set_dictation_active(false);
                 meter_pump.set_test_active(false);
+                audio_open_gen.fetch_add(1, Ordering::AcqRel);
                 audio_pump_running.store(false, Ordering::Release);
                 if let Some(cap) = audio_capture.take() {
                     cap.stop();
@@ -1741,6 +1767,7 @@ fn run_orchestrator_inner(
     updater.shutdown();
     meter_pump.shutdown();
     timer.shutdown();
+    audio_open_gen.fetch_add(1, Ordering::AcqRel);
     audio_pump_running.store(false, Ordering::Release);
     if let Some(cap) = audio_capture.take() {
         cap.stop();
@@ -1976,9 +2003,44 @@ fn elapsed_ms(epoch: Instant) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn resolve_caps_up_machine_ms(
+    anchor: Option<(u32, u64)>,
+    up_kb_ms: u64,
+    fallback_now_ms: u64,
+) -> u64 {
+    match anchor {
+        Some((down_kb_ms, down_machine_ms)) => {
+            let held_ms = u64::from((up_kb_ms as u32).wrapping_sub(down_kb_ms));
+            down_machine_ms.saturating_add(held_ms)
+        }
+        None => fallback_now_ms,
+    }
+}
+
 fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caps_up_uses_hardware_press_delta_even_if_orchestrator_was_delayed() {
+        // Key down occurred at machine t=1000 ms (kb.time=50_000), key up occurred 85 ms later
+        // (kb.time=50_085), while the orchestrator finished blocking work at t=1450 ms.
+        let resolved = resolve_caps_up_machine_ms(Some((50_000, 1_000)), 50_085, 1_450);
+        assert_eq!(resolved, 1_085);
+    }
+
+    #[test]
+    fn caps_up_handles_32bit_tick_wraparound_and_missing_anchor() {
+        let wrapped = resolve_caps_up_machine_ms(Some((u32::MAX - 20, 2_000)), 69, 2_900);
+        assert_eq!(wrapped, 2_090);
+        assert_eq!(resolve_caps_up_machine_ms(None, 123, 5_000), 5_000);
+    }
 }

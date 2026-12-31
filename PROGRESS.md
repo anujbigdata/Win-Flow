@@ -149,3 +149,16 @@ Option C2 (`~16.5 MB` idle daemon RAM) and the full 38-pack TinyASR multi-langua
 - **Fix:**
   - Added `crates/winflow-win32/src/window_icon.rs` (`set_process_app_user_model_id("com.winflow.app")` via `SetCurrentProcessExplicitAppUserModelID` and `apply_process_window_icons(1)` stamping `GCLP_HICON`, `GCLP_HICONSM`, `WM_SETICON(ICON_BIG)`, and `WM_SETICON(ICON_SMALL)` from the embedded PE `winflow.ico` resource on visible unowned top-level windows).
   - Updated `crates/winflow-app/src/main.rs` to bind `com.winflow.app` at startup, call `rune::set_app_icon_resource(1)` before `App::new_with(...)`, and apply PE class/window icons on `--ui-child` window creation.
+
+
+---
+
+## v0.1.6 — Single-Click Caps Lock Dictation Fix
+- **Root Cause:**
+  1. `MachineEffect::StartAudioCapture` called `CaptureSession::start(...)` synchronously on the daemon orchestrator thread, blocking `orch_rx` while opening WASAPI / Bluetooth Hands-Free devices (> 280 ms).
+  2. `bridge.rs` discarded `HookEvent` hardware `KBDLLHOOKSTRUCT.time` timestamps and evaluated `CapsUp` using `elapsed_ms(epoch)` *after* `StartAudioCapture` returned, misclassifying quick single-click Caps Lock taps as holds (`>= hold_threshold_ms`) so the HUD popped up briefly (~1s) and immediately finalized/closed.
+  3. `CaptureSession::start` did not fall back to the default microphone on `AudioInputError::DeviceNotFound`.
+- **Fix:**
+  - Moved `CaptureSession::start` onto an asynchronous `winflow-audio-open` worker thread guarded by an atomic `audio_open_gen` generation counter so `CapsDown` shows the HUD immediately and never blocks key handling.
+  - Preserved `KBDLLHOOKSTRUCT.time` (`wrapping_sub` 32-bit delta via `resolve_caps_up_machine_ms`) in `crates/winflow-app/src/bridge.rs` so single-click duration is measured cleanly regardless of background I/O.
+  - Extended `CaptureSession::start` in `crates/winflow-audio/src/capture.rs` to fall back to the system default microphone on `DeviceNotFound`, and raised `default_hold_threshold_ms()` to `350` ms in `crates/winflow-core/src/config.rs`.

@@ -116,7 +116,7 @@ pub enum ThemePreference {
 }
 
 fn default_hold_threshold_ms() -> u64 {
-    280
+    350
 }
 
 fn default_toast_duration_ms() -> u64 {
@@ -317,7 +317,7 @@ mod tests {
         let partial = r#"{"language": "Hinglish"}"#;
         let mut parsed = AppSettings::from_json(partial).expect("parse partial config");
         assert_eq!(parsed.language, LanguageMode::Hinglish);
-        assert_eq!(parsed.hold_threshold_ms, 280);
+        assert_eq!(parsed.hold_threshold_ms, 350);
         assert!(parsed.restore_clipboard_after_paste);
         assert!(!parsed.paste_in_unrecognized_apps);
         assert!(parsed.auto_check_updates);
