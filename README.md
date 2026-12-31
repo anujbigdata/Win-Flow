@@ -4,12 +4,24 @@ Minimalist, **100% offline** voice dictation for Windows — built in Rust with 
 
 ---
 
+## Preview
+
+### Main App
+![Win-Flow Home](docs/screenshots/app-home.png)
+![Win-Flow Languages](docs/screenshots/app-languages.png)
+
+### First-Run Onboarding
+![Win-Flow Onboarding Welcome](docs/screenshots/onboarding-welcome.png)
+![Win-Flow Onboarding Languages](docs/screenshots/onboarding-languages.png)
+
+---
+
 ## Features
 
-- **English, Hindi & Hinglish (Auto Mode)** — Speak English, Devanagari Hindi (`।`), or mixed Hinglish (Devanagari or Romanized Latin) seamlessly via Silero VAD + TinyLID, or lock a single language.
+- **English, Hindi & Hinglish (Auto Mode) + 70+ Expandable Languages** — Defaults strictly to English, Devanagari Hindi (`।`), and Hinglish via Silero VAD + TinyLID, with an expandable catalog covering Indian regional (Marathi, Urdu, Tamil, Telugu, Kannada, Malayalam, Gujarati, Bengali, Punjabi, etc.) and global TinyASR languages.
+- **~16.5 MB Idle Background Daemon** — Split-process architecture keeps the tray daemon & zero-GPU Win32 layered pill HUD (`[✕ | waveform | ■]`) at ~16.5 MB RAM when idle, while loading DX12 UI windows ephemerally on demand and auto-unloading idle ASR weights.
 - **Strictly Selective Models (~68.5 MiB)** — Downloads only the verified offline files needed for your chosen languages (`~34–68.5 MiB` total) over Rust `rune-http` + Windows Schannel TLS with constant-time SHA-256 verification.
-- **Liquid Glass UI & Floating Pill HUD** — DX12 GPU interface with Windows 11 system backdrop material, accessibility fallbacks, and a non-activating `[✕ | waveform | ■]` floating pill that lets you cancel or stop without stealing editor focus.
-- **Guided First-Run Onboarding** — Pick from the 3 offline languages, stream model packs with live speed/progress and offline retry recovery, and verify your microphone + `CapsLock` shortcut on launch.
+- **Guided First-Run Onboarding** — Pick languages, stream model packs with live speed/progress and offline retry recovery, and verify your microphone + `CapsLock` shortcut on launch.
 - **Hybrid `CapsLock` Trigger + Clipboard Fallback** — Hold (`>= 280 ms`) for push-to-talk, tap for hands-free (`Shift + CapsLock` keeps regular Caps Lock; `Esc` cancels). Pastes into focused inputs or automatically copies to your clipboard when no input is focused.
 - **On-Device Insights & Dictionary** — Track local WPM speed, target-app breakdown, and 12-week activity streaks alongside custom vocabulary biasing and voice snippets.
 - **Signed Auto-Updates & Smart GPU Selection** — Prefers dedicated GPUs (`DiscreteGpu`) when available, and checks/stages Ed25519-signed updates from GitHub Releases for one-click restart.
@@ -22,8 +34,8 @@ Grab the latest build from [**GitHub Releases**](https://github.com/anujbigdata/
 
 | Package | Best for |
 | :--- | :--- |
-| `Win-Flow-v0.1.3-windows-x86_64-setup.exe` | Standard Windows install with Start Menu shortcuts & uninstaller |
-| `Win-Flow-v0.1.3-windows-x86_64.zip` | Portable folder — extract anywhere and run `winflow-app.exe` |
+| `Win-Flow-v0.1.4-windows-x86_64-setup.exe` | Standard Windows install with Start Menu shortcuts & uninstaller |
+| `Win-Flow-v0.1.4-windows-x86_64.zip` | Portable folder — extract anywhere and run `winflow-app.exe` |
 
 ---
 
@@ -52,7 +64,7 @@ cargo run -p winflow-app
 
 # Build release binary & installer/portable ZIP
 cargo build --release -p winflow-app --bin winflow-app --bin winflow-pack
-.\target\release\winflow-pack.exe --sequence 1003
+.\target\release\winflow-pack.exe --sequence 1004
 ```
 
 ## License

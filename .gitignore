@@ -19,6 +19,7 @@
 /artifacts/
 *.png
 !crates/winflow-app/assets/*.png
+!docs/screenshots/*.png
 *.jsonl
 *.mp4
 
