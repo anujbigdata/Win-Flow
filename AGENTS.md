@@ -1,6 +1,7 @@
 # AGENTS.md — Win-Flow AI Agent Guide
 
 > Read this file **and** `PROGRESS.md` before making any changes. Update `PROGRESS.md` whenever you finish a task, change an architectural decision, or hit a blocker.
+> **Release Rule:** Whenever code changes are pushed to GitHub, follow `RELEASE.md` to bump the version, build the installer & portable ZIP, create the next tag, and publish to GitHub Releases.
 
 ## 1. Mission & Product Requirements
 
