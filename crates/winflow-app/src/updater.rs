@@ -113,8 +113,11 @@ impl UpdateUiState {
         (self.progress_frac as f32 / 1000.0).clamp(0.0, 1.0)
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn progress_caption(&self) -> Option<String> {
-        let pct = (self.progress_frac as f32 / 10.0).clamp(0.0, 100.0).round() as u32;
+        let pct = (f32::from(self.progress_frac) / 10.0)
+            .clamp(0.0, 100.0)
+            .round() as u32;
         if self.total_bytes > 0 {
             Some(format!(
                 "{} / {} ({pct}%)",
@@ -542,6 +545,7 @@ impl UpdaterHost {
         let snap = svc.snapshot();
         let captured = self.captured.lock().ok().and_then(|g| g.clone());
 
+        #[allow(clippy::cast_possible_truncation)]
         let (mut downloaded, mut total, mut frac) = match snap.progress {
             Some(p) => {
                 let ratio = p.fraction().unwrap_or(0.0);
@@ -654,18 +658,68 @@ impl UpdaterHost {
     }
 }
 
-/// Validates and opens an external release/installer URL in the user's default Windows browser.
-pub(crate) fn open_release_url_in_browser(raw_url: &str) -> Result<(), String> {
+/// Resolves an OS utility under `%SystemRoot%\System32` strictly so CWD/`PATH` cannot hijack it.
+pub(crate) fn system32_exe(binary_name: &str) -> Result<PathBuf, String> {
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("windir"))
+        .ok_or_else(|| "SystemRoot environment variable is unset".to_owned())?;
+    let candidate = PathBuf::from(sys_root).join("System32").join(binary_name);
+    let meta = std::fs::symlink_metadata(&candidate)
+        .map_err(|e| format!("System binary `{}` unavailable: {e}", candidate.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "Refusing non-regular System32 binary `{}`",
+            candidate.display()
+        ));
+    }
+    Ok(candidate)
+}
+
+/// Rejects shell/argument injection characters (`"`, whitespace, `%`, `\`, `;`, `&`, `|`, etc.)
+/// and confirms the URL stays strictly within `anujbigdata/Win-Flow` releases.
+pub(crate) fn validate_release_url(raw_url: &str) -> Result<&str, String> {
     let url = raw_url.trim();
-    let allowed = url.starts_with("https://github.com/anujbigdata/Win-Flow/")
+    if url.is_empty() || url.len() > 512 {
+        return Err("Invalid release URL length".to_owned());
+    }
+    let allowed_origin = url.starts_with("https://github.com/anujbigdata/Win-Flow/")
         || (cfg!(debug_assertions) && url.starts_with("http://127.0.0.1:"));
-    if !allowed {
+    if !allowed_origin {
         return Err(format!("Blocked unexpected release URL `{url}`"));
     }
+    let all_safe_chars = url.bytes().all(|b| {
+        matches!(
+            b,
+            b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'.'
+                | b'_'
+                | b'~'
+                | b':'
+                | b'/'
+                | b'?'
+                | b'#'
+                | b'='
+                | b'+'
+        )
+    });
+    if !all_safe_chars {
+        return Err("Blocked disallowed characters in release URL".to_owned());
+    }
+    Ok(url)
+}
+
+/// Validates and opens an external release/installer URL in the user's default Windows browser
+/// via pinned `%SystemRoot%\System32\rundll32.exe`.
+pub(crate) fn open_release_url_in_browser(raw_url: &str) -> Result<(), String> {
+    let url = validate_release_url(raw_url)?;
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("rundll32.exe")
+        let rundll32 = system32_exe("rundll32.exe")?;
+        std::process::Command::new(rundll32)
             .args(["url.dll,FileProtocolHandler", url])
             .spawn()
             .map_err(|e| format!("Could not open browser: {e}"))?;
@@ -692,6 +746,16 @@ mod tests {
             Some(RELEASE_PUBLIC_KEY)
         );
         assert!(parse_hex_32("not-hex").is_none());
+    }
+
+    #[test]
+    fn release_url_validation_blocks_command_and_path_injection() {
+        assert!(validate_release_url(RELEASE_PAGE_URL).is_ok());
+        assert!(validate_release_url("https://github.com/anujbigdata/Win-Flow/releases/tag/v0.1.1").is_ok());
+        assert!(validate_release_url("https://github.com/anujbigdata/Win-Flow/x\" calc.exe").is_err());
+        assert!(validate_release_url("https://github.com/anujbigdata/Win-Flow/%COMSPEC%").is_err());
+        assert!(validate_release_url("https://github.com/anujbigdata/Win-Flow/a&calc.exe").is_err());
+        assert!(validate_release_url("https://evil.example.com/Win-Flow/latest").is_err());
     }
 
     #[test]

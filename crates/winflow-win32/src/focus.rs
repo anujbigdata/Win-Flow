@@ -31,21 +31,41 @@ thread_local! {
     static UIA_INSTANCE: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
 }
 
-/// Probes the current Windows foreground window and focused control to decide whether
-/// dictated text can be pasted directly or should be copied to the clipboard.
-pub fn probe_foreground_target() -> FocusTarget {
-    // SAFETY: Win32 foreground inspection APIs are thread-safe to read from worker threads.
+/// Opaque verified handle binding a focus probe result to a specific live Win32 window & PID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetWindowToken {
+    pub hwnd_raw: isize,
+    pub pid: u32,
+}
+
+/// Focus classification bundled with its window verification token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbedForeground {
+    pub target: FocusTarget,
+    pub token: Option<TargetWindowToken>,
+}
+
+/// Probes the current Windows foreground window and returns both target classification and a
+/// window verification token checked right before text injection.
+pub fn probe_foreground_guarded() -> ProbedForeground {
+    // SAFETY: Win32 foreground inspection APIs are safe to query from worker threads.
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
-        return FocusTarget::NonEditable {
-            reason: "No active window".to_owned(),
+        return ProbedForeground {
+            target: FocusTarget::NonEditable {
+                reason: "No active window".to_owned(),
+            },
+            token: None,
         };
     }
 
     // SAFETY: `IsIconic` queries minimized status of a valid HWND.
     if unsafe { IsIconic(hwnd) }.as_bool() {
-        return FocusTarget::NonEditable {
-            reason: "Foreground window minimized".to_owned(),
+        return ProbedForeground {
+            target: FocusTarget::NonEditable {
+                reason: "Foreground window minimized".to_owned(),
+            },
+            token: None,
         };
     }
 
@@ -56,31 +76,81 @@ pub fn probe_foreground_target() -> FocusTarget {
     let process_name = process_exe_name(pid).unwrap_or_else(|| "Active App".to_owned());
 
     if let Some(shell_reason) = classify_non_editable_shell(&class_name, &process_name) {
-        return FocusTarget::NonEditable {
-            reason: shell_reason.to_owned(),
+        return ProbedForeground {
+            target: FocusTarget::NonEditable {
+                reason: shell_reason.to_owned(),
+            },
+            token: None,
         };
     }
 
+    let token = Some(TargetWindowToken {
+        hwnd_raw: hwnd.0 as isize,
+        pid,
+    });
     let has_caret = thread_has_caret(tid);
     if is_known_terminal_process(&process_name) {
-        return FocusTarget::Editable {
-            app_name: process_name,
+        return ProbedForeground {
+            target: FocusTarget::Editable {
+                app_name: process_name,
+            },
+            token,
         };
     }
 
     if let Some(uia_verdict) = probe_uia_focus(&process_name, has_caret) {
-        return uia_verdict;
-    }
-
-    if has_caret {
-        return FocusTarget::Editable {
-            app_name: process_name,
+        return ProbedForeground {
+            target: uia_verdict,
+            token,
         };
     }
 
-    FocusTarget::Unknown {
-        app_name: process_name,
+    let target = if has_caret {
+        FocusTarget::Editable {
+            app_name: process_name,
+        }
+    } else {
+        FocusTarget::Unknown {
+            app_name: process_name,
+        }
+    };
+    ProbedForeground { target, token }
+}
+
+/// Probes the current Windows foreground window and focused control.
+pub fn probe_foreground_target() -> FocusTarget {
+    probe_foreground_guarded().target
+}
+
+/// Verifies immediately before `SendInput` that the foreground window is still active, non-shell,
+/// non-UAC/lockscreen, and (when provided) matches the window & PID captured on probe.
+pub fn verify_foreground_before_inject(expected: Option<TargetWindowToken>) -> Result<(), String> {
+    // SAFETY: Queries current foreground window handle safely.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return Err("No active foreground window".to_owned());
     }
+    // SAFETY: Checks minimized state on non-null foreground HWND.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return Err("Target window was minimized".to_owned());
+    }
+
+    let class_name = window_class_name(hwnd);
+    let mut pid = 0u32;
+    // SAFETY: Reads owning PID of foreground HWND.
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let process_name = process_exe_name(pid).unwrap_or_default();
+    if let Some(reason) = classify_non_editable_shell(&class_name, &process_name) {
+        return Err(reason.to_owned());
+    }
+
+    if let Some(tok) = expected {
+        let cur_hwnd = hwnd.0 as isize;
+        if cur_hwnd != tok.hwnd_raw || (tok.pid != 0 && pid != tok.pid) {
+            return Err("Active window changed during dictation — copied safely to clipboard".to_owned());
+        }
+    }
+    Ok(())
 }
 
 fn classify_non_editable_shell(class_name: &str, process_name: &str) -> Option<&'static str> {
@@ -90,8 +160,12 @@ fn classify_non_editable_shell(class_name: &str, process_name: &str) -> Option<&
     if matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
         return Some("Taskbar focused");
     }
-    if process_name.eq_ignore_ascii_case("LockApp.exe") {
-        return Some("Lock screen active");
+    if process_name.eq_ignore_ascii_case("LockApp.exe")
+        || process_name.eq_ignore_ascii_case("LogonUI.exe")
+        || process_name.eq_ignore_ascii_case("consent.exe")
+        || process_name.eq_ignore_ascii_case("CredentialUIBroker.exe")
+    {
+        return Some("Protected Windows security screen active");
     }
     None
 }
@@ -137,7 +211,7 @@ fn thread_has_caret(tid: u32) -> bool {
         return false;
     }
     let mut info = GUITHREADINFO {
-        cbSize: size_of::<GUITHREADINFO>() as u32,
+        cbSize: u32::try_from(size_of::<GUITHREADINFO>()).unwrap_or(0),
         ..Default::default()
     };
     // SAFETY: `cbSize` is properly initialized for `GetGUIThreadInfo`.
@@ -160,7 +234,10 @@ fn window_class_name(hwnd: HWND) -> String {
     if len <= 0 {
         return String::new();
     }
-    String::from_utf16_lossy(&buf[..len as usize])
+    let take = usize::try_from(len).unwrap_or(0).min(buf.len());
+    buf.get(..take)
+        .map(String::from_utf16_lossy)
+        .unwrap_or_default()
 }
 
 fn process_exe_name(pid: u32) -> Option<String> {
@@ -170,7 +247,7 @@ fn process_exe_name(pid: u32) -> Option<String> {
     // SAFETY: Opens process with read-only limited query permission and closes handle explicitly.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
+    let mut len = u32::try_from(buf.len()).unwrap_or(512);
     let ok = unsafe {
         QueryFullProcessImageNameW(
             handle,
@@ -186,7 +263,8 @@ fn process_exe_name(pid: u32) -> Option<String> {
     if !ok || len == 0 {
         return None;
     }
-    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let take = usize::try_from(len).unwrap_or(0).min(buf.len());
+    let full = buf.get(..take).map(String::from_utf16_lossy)?;
     full.rsplit(['\\', '/']).next().map(str::to_owned)
 }
 

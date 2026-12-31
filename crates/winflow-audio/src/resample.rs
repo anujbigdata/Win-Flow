@@ -6,10 +6,10 @@ pub fn downmix_to_mono(interleaved: &[f32], channels: u16) -> Vec<f32> {
     if ch == 1 {
         return interleaved.to_vec();
     }
-    let frames = interleaved.len() / ch;
+    let chunks = interleaved.chunks_exact(ch);
     let inv = 1.0 / ch as f32;
-    let mut mono = Vec::with_capacity(frames);
-    for frame in interleaved.chunks_exact(ch) {
+    let mut mono = Vec::with_capacity(chunks.len());
+    for frame in chunks {
         let sum: f32 = frame.iter().copied().sum();
         mono.push(sum * inv);
     }

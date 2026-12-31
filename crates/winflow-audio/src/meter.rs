@@ -54,39 +54,44 @@ impl AudioMeter {
         self.peak.store(peak.to_bits(), Ordering::Release);
 
         // Compute dynamic slice energies so bars ripple organically with speech syllables.
-        let slice_len = (samples.len() / BAND_COUNT).max(1);
-        for i in 0..BAND_COUNT {
-            let start = (i * slice_len).min(samples.len());
-            let end = if i + 1 == BAND_COUNT {
+        let slice_len = samples.len().checked_div(BAND_COUNT).unwrap_or(1).max(1);
+        for (i, (&weight, band_atom)) in ENVELOPE_WEIGHTS.iter().zip(self.bands.iter()).enumerate() {
+            let start = (i.saturating_mul(slice_len)).min(samples.len());
+            let end = if i.saturating_add(1) == BAND_COUNT {
                 samples.len()
             } else {
-                ((i + 1) * slice_len).min(samples.len())
+                (i.saturating_add(1).saturating_mul(slice_len)).min(samples.len())
             };
 
-            let slice_rms = if end > start {
-                let sq: f32 = samples[start..end].iter().map(|&x| x * x).sum();
-                (sq / (end - start) as f32).sqrt()
-            } else {
-                rms
+            let slice_rms = match samples.get(start..end) {
+                Some(window) if !window.is_empty() => {
+                    let sq: f32 = window.iter().map(|&x| x * x).sum();
+                    (sq / window.len() as f32).sqrt()
+                }
+                _ => rms,
             };
 
             // Logarithmic-feel boost tailored for typical speech amplitudes (0.01..0.25).
             let blended = (slice_rms * 0.65 + rms * 0.35) * 6.5;
-            let shaped = (blended.sqrt() * ENVELOPE_WEIGHTS[i]).clamp(0.0, 1.0);
+            let shaped = (blended.sqrt() * weight).clamp(0.0, 1.0);
 
-            let prev = f32::from_bits(self.bands[i].load(Ordering::Acquire));
+            let prev = f32::from_bits(band_atom.load(Ordering::Acquire));
             let smoothed = if shaped >= prev {
                 prev + (shaped - prev) * 0.68
             } else {
                 prev * 0.78 + shaped * 0.22
             };
-            self.bands[i].store(smoothed.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+            band_atom.store(smoothed.clamp(0.0, 1.0).to_bits(), Ordering::Release);
         }
     }
 
     /// Reads all 12 smoothed band values (`0.0..=1.0`).
     pub fn snapshot(&self) -> [f32; BAND_COUNT] {
-        std::array::from_fn(|i| f32::from_bits(self.bands[i].load(Ordering::Acquire)))
+        std::array::from_fn(|i| {
+            self.bands
+                .get(i)
+                .map_or(0.0, |atom| f32::from_bits(atom.load(Ordering::Acquire)))
+        })
     }
 
     pub fn rms(&self) -> f32 {

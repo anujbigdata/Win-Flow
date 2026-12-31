@@ -15,7 +15,8 @@ fn main() {
         );
 
         if let Err(err) = rune_update::win_install::resources::embed(&resources) {
-            panic!("{err}");
+            eprintln!("winflow-app build resource error: {err}");
+            std::process::exit(1);
         }
     }
 }

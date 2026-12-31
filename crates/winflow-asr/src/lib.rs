@@ -1,6 +1,15 @@
 //! Selective offline TinyASR model management, streaming engine, and Hinglish post-processing.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )
+)]
 
 pub mod catalog;
 pub mod engine;
@@ -8,8 +17,8 @@ pub mod hinglish;
 pub mod postprocess;
 
 pub use catalog::{
-    ModelArtifact, ModelPaths, REQUIRED_ARTIFACTS, all_unpacked_present, gunzip_file,
-    missing_artifacts, sha256_hex,
+    MAX_UNCOMPRESSED_MODEL_BYTES, ModelArtifact, ModelPaths, REQUIRED_ARTIFACTS,
+    all_unpacked_present, constant_time_hex_eq, gunzip_file, missing_artifacts, sha256_hex,
 };
 pub use engine::{AsrCommand, AsrEngine, AsrWorkerEvent, ModelsLoadState};
 pub use hinglish::devanagari_to_roman;

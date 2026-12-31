@@ -19,7 +19,7 @@ winflow-win32 = { path = "crates/winflow-win32" }
 winflow-audio = { path = "crates/winflow-audio" }
 winflow-asr = { path = "crates/winflow-asr" }
 tinyasr = { path = "third_party/tinyasr" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "25a802768bf3282b8773a6634c1a53326245d507", default-features = true }
+rune = { git = "https://github.com/anomalyco/rune", rev = "25a802768bf3282b8773a6634c1a53326245d507", default-features = true, features = ["windows-system-material"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "25a802768bf3282b8773a6634c1a53326245d507", default-features = false, features = ["extra-widgets", "shell-layout"] }
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "25a802768bf3282b8773a6634c1a53326245d507", default-features = false, features = ["win-install", "in-app", "net", "tar-zst", "ed25519", "manifest-sign"] }
 serde = { version = "1", features = ["derive"] }
@@ -53,3 +53,5 @@ opt-level = 3
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+overflow-checks = true
+strip = "symbols"

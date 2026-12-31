@@ -1,0 +1,463 @@
+//! Streaming model pack downloader using `rune-http` + Windows Schannel (`UreqTransport`),
+//! with byte-level speed/progress, instant cancellation, SHA-256 verification, and 128 MiB gzip cap.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use rune::Live;
+use rune_update::transport::{HttpRequest, Transport, TransportError, UreqTransport};
+use winflow_asr::catalog::{
+    ModelArtifact, StreamingSha256, constant_time_hex_eq, gunzip_file, missing_artifacts_for,
+};
+
+use crate::bridge::{ModelFileStatus, OrchestratorEvent, collect_model_statuses};
+
+const DOWNLOAD_CHUNK_BYTES: usize = 32 * 1024;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(20);
+const ALLOWED_MODEL_PREFIX: &str = "https://huggingface.co/TelegramMessenger/TinyASR/";
+
+/// Per-file lifecycle state rendered in the Onboarding download list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModelDownloadPhase {
+    Pending,
+    Downloading { percent: u8 },
+    Verifying,
+    Installed,
+    Failed(String),
+}
+
+/// Validates that a model URL stays pinned to our expected HTTPS origin.
+pub(crate) fn validate_model_url(url: &str) -> Result<(), String> {
+    if url.starts_with(ALLOWED_MODEL_PREFIX) && !url.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err("Refusing unexpected model download origin".to_owned())
+    }
+}
+
+/// Formats bytes/sec throughput cleanly (`"4.6 MB/s"` or `"512 KB/s"`).
+pub(crate) fn format_speed(bps: u64) -> String {
+    if bps == 0 {
+        return "Starting...".to_owned();
+    }
+    let mib_per_sec = bps as f64 / (1024.0 * 1024.0);
+    if mib_per_sec >= 0.1 {
+        format!("{mib_per_sec:.1} MB/s")
+    } else {
+        let kib = bps as f64 / 1024.0;
+        format!("{kib:.0} KB/s")
+    }
+}
+
+/// Translates transport / TLS errors into clear offline recovery guidance.
+pub(crate) fn humanize_network_error(err: &TransportError) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_lowercase();
+    if lower.contains("dns")
+        || lower.contains("resolve")
+        || lower.contains("no such host")
+        || lower.contains("unreachable")
+        || lower.contains("timed out")
+        || lower.contains("connection refused")
+        || lower.contains("reset")
+    {
+        "You appear to be offline or HuggingFace is unreachable right now. Check your internet connection and retry.".to_owned()
+    } else if matches!(err, TransportError::Tls(_)) {
+        format!("Secure HTTPS/TLS handshake failed ({raw}). Check system clock or proxy settings.")
+    } else {
+        format!("Download interrupted: {raw}")
+    }
+}
+
+/// Runs selective streaming download + SHA-256 verification + atomic gunzip for `selected`.
+pub(crate) fn run_selective_download_worker(
+    models_dir: &Path,
+    selected: Vec<&'static ModelArtifact>,
+    cancel: Arc<AtomicBool>,
+    live_progress: Arc<Live<f32>>,
+    orch_tx: Sender<OrchestratorEvent>,
+) {
+    if let Err(err) = fs::create_dir_all(models_dir) {
+        let _ = orch_tx.send(OrchestratorEvent::DownloadFinished {
+            ok: false,
+            cancelled: false,
+            error: Some(format!("Could not create models folder: {err}")),
+            message: format!("Could not create models folder: {err}"),
+            model_statuses: collect_model_statuses(models_dir),
+            file_phases: Vec::new(),
+        });
+        return;
+    }
+
+    let missing = missing_artifacts_for(models_dir, &selected);
+    let mut phases: Vec<(&'static str, ModelDownloadPhase)> = selected
+        .iter()
+        .map(|a| {
+            let st = if missing.iter().any(|m| m.id == a.id) {
+                ModelDownloadPhase::Pending
+            } else {
+                ModelDownloadPhase::Installed
+            };
+            (a.id, st)
+        })
+        .collect();
+
+    if missing.is_empty() {
+        live_progress.set(1.0);
+        let _ = orch_tx.send(OrchestratorEvent::DownloadFinished {
+            ok: true,
+            cancelled: false,
+            error: None,
+            message: "All selected offline language models are installed and verified.".to_owned(),
+            model_statuses: collect_model_statuses(models_dir),
+            file_phases: phases,
+        });
+        return;
+    }
+
+    let total_bytes: u64 = missing.iter().map(|a| a.compressed_bytes).sum();
+    let total_files = missing.len();
+    let transport = UreqTransport::new();
+    let started_all = Instant::now();
+    let mut completed_bytes: u64 = 0;
+
+    for (idx, artifact) in missing.into_iter().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            live_progress.set(0.0);
+            let _ = orch_tx.send(OrchestratorEvent::DownloadFinished {
+                ok: false,
+                cancelled: true,
+                error: None,
+                message: "Download cancelled — partial files were cleaned up.".to_owned(),
+                model_statuses: collect_model_statuses(models_dir),
+                file_phases: phases,
+            });
+            return;
+        }
+
+        set_file_phase(&mut phases, artifact.id, ModelDownloadPhase::Downloading { percent: 0 });
+        let status = format!(
+            "Downloading {} ({}/{})...",
+            artifact.gz_filename,
+            idx + 1,
+            total_files
+        );
+        emit_progress(
+            &orch_tx,
+            &live_progress,
+            status.clone(),
+            completed_bytes,
+            total_bytes,
+            0,
+            collect_model_statuses(models_dir),
+            phases.clone(),
+        );
+
+        let step_result = stream_verify_and_unpack(
+            models_dir,
+            artifact,
+            idx,
+            total_files,
+            completed_bytes,
+            total_bytes,
+            started_all,
+            &transport,
+            &cancel,
+            &live_progress,
+            &mut phases,
+            &orch_tx,
+        );
+
+        match step_result {
+            Ok(()) => {
+                completed_bytes = completed_bytes.saturating_add(artifact.compressed_bytes);
+                set_file_phase(&mut phases, artifact.id, ModelDownloadPhase::Installed);
+                emit_progress(
+                    &orch_tx,
+                    &live_progress,
+                    format!("Verified {}", artifact.unpacked_filename),
+                    completed_bytes,
+                    total_bytes,
+                    0,
+                    collect_model_statuses(models_dir),
+                    phases.clone(),
+                );
+            }
+            Err(DownloadOutcomeError::Cancelled) => {
+                set_file_phase(&mut phases, artifact.id, ModelDownloadPhase::Pending);
+                live_progress.set(0.0);
+                let _ = orch_tx.send(OrchestratorEvent::DownloadFinished {
+                    ok: false,
+                    cancelled: true,
+                    error: None,
+                    message: "Download cancelled — no partial files left on disk.".to_owned(),
+                    model_statuses: collect_model_statuses(models_dir),
+                    file_phases: phases,
+                });
+                return;
+            }
+            Err(DownloadOutcomeError::Failed(reason)) => {
+                set_file_phase(&mut phases, artifact.id, ModelDownloadPhase::Failed(reason.clone()));
+                live_progress.set(0.0);
+                let _ = orch_tx.send(OrchestratorEvent::DownloadFinished {
+                    ok: false,
+                    cancelled: false,
+                    error: Some(reason.clone()),
+                    message: format!("{} failed: {reason}", artifact.gz_filename),
+                    model_statuses: collect_model_statuses(models_dir),
+                    file_phases: phases,
+                });
+                return;
+            }
+        }
+    }
+
+    live_progress.set(1.0);
+    let _ = orch_tx.send(OrchestratorEvent::DownloadFinished {
+        ok: true,
+        cancelled: false,
+        error: None,
+        message: "Downloaded and verified selected offline language models.".to_owned(),
+        model_statuses: collect_model_statuses(models_dir),
+        file_phases: phases,
+    });
+}
+
+enum DownloadOutcomeError {
+    Cancelled,
+    Failed(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_verify_and_unpack(
+    models_dir: &Path,
+    artifact: &'static ModelArtifact,
+    file_idx: usize,
+    total_files: usize,
+    completed_before: u64,
+    total_bytes: u64,
+    started_all: Instant,
+    transport: &UreqTransport,
+    cancel: &AtomicBool,
+    live_progress: &Arc<Live<f32>>,
+    phases: &mut Vec<(&'static str, ModelDownloadPhase)>,
+    orch_tx: &Sender<OrchestratorEvent>,
+) -> Result<(), DownloadOutcomeError> {
+    validate_model_url(artifact.url).map_err(DownloadOutcomeError::Failed)?;
+
+    let req = HttpRequest {
+        url: artifact.url.to_owned(),
+        headers: vec![("User-Agent".to_owned(), "Win-Flow/0.1".to_owned())],
+        timeout: None,
+    };
+
+    let mut resp = transport
+        .get_with_idle_timeout(&req, Some(IDLE_READ_TIMEOUT))
+        .map_err(|e| DownloadOutcomeError::Failed(humanize_network_error(&e)))?;
+
+    if !(200..300).contains(&resp.status) {
+        return Err(DownloadOutcomeError::Failed(format!(
+            "HTTP server returned status {}",
+            resp.status
+        )));
+    }
+
+    let gz_tmp = models_dir.join(format!(
+        ".{}.{}.downloading",
+        artifact.gz_filename,
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&gz_tmp);
+
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&gz_tmp)
+        .map_err(|e| DownloadOutcomeError::Failed(format!("could not create temp file: {e}")))?;
+
+    let mut hasher = StreamingSha256::new();
+    let mut buf = [0u8; DOWNLOAD_CHUNK_BYTES];
+    let mut file_bytes: u64 = 0;
+    let mut last_emit = Instant::now();
+
+    let stream_res: Result<(), DownloadOutcomeError> = loop {
+        if cancel.load(Ordering::Acquire) {
+            break Err(DownloadOutcomeError::Cancelled);
+        }
+        match resp.body.read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                let next_total = file_bytes.saturating_add(n as u64);
+                if next_total > artifact.compressed_bytes {
+                    break Err(DownloadOutcomeError::Failed(format!(
+                        "download exceeded expected {} bytes",
+                        artifact.compressed_bytes
+                    )));
+                }
+                if let Some(chunk) = buf.get(..n) {
+                    if let Err(err) = out.write_all(chunk) {
+                        break Err(DownloadOutcomeError::Failed(format!("disk write error: {err}")));
+                    }
+                    hasher.update(chunk);
+                }
+                file_bytes = next_total;
+
+                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                    let overall_done = completed_before.saturating_add(file_bytes);
+                    let elapsed = started_all.elapsed().as_secs_f64().max(0.05);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let speed_bps = ((overall_done as f64) / elapsed).max(0.0) as u64;
+                    let pct = percent_u8(file_bytes, artifact.compressed_bytes);
+                    set_file_phase(phases, artifact.id, ModelDownloadPhase::Downloading { percent: pct });
+                    emit_progress(
+                        orch_tx,
+                        live_progress,
+                        format!(
+                            "Downloading {} ({}/{}) · {pct}%",
+                            artifact.gz_filename,
+                            file_idx + 1,
+                            total_files
+                        ),
+                        overall_done,
+                        total_bytes,
+                        speed_bps,
+                        collect_model_statuses(models_dir),
+                        phases.clone(),
+                    );
+                    last_emit = Instant::now();
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                break Err(DownloadOutcomeError::Failed(format!(
+                    "connection dropped mid-download: {e}"
+                )));
+            }
+        }
+    };
+
+    if let Err(err) = stream_res {
+        drop(out);
+        let _ = fs::remove_file(&gz_tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = out.sync_all() {
+        drop(out);
+        let _ = fs::remove_file(&gz_tmp);
+        return Err(DownloadOutcomeError::Failed(format!("flush error: {err}")));
+    }
+    drop(out);
+
+    if file_bytes != artifact.compressed_bytes {
+        let _ = fs::remove_file(&gz_tmp);
+        return Err(DownloadOutcomeError::Failed(format!(
+            "incomplete archive (expected {} bytes, got {file_bytes})",
+            artifact.compressed_bytes
+        )));
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        let _ = fs::remove_file(&gz_tmp);
+        return Err(DownloadOutcomeError::Cancelled);
+    }
+
+    set_file_phase(phases, artifact.id, ModelDownloadPhase::Verifying);
+    emit_progress(
+        orch_tx,
+        live_progress,
+        format!("Verifying SHA-256 & extracting {}...", artifact.unpacked_filename),
+        completed_before.saturating_add(file_bytes),
+        total_bytes,
+        0,
+        collect_model_statuses(models_dir),
+        phases.clone(),
+    );
+
+    let actual_sha = hasher.finalize_hex();
+    if !constant_time_hex_eq(&actual_sha, artifact.gz_sha256) {
+        let _ = fs::remove_file(&gz_tmp);
+        return Err(DownloadOutcomeError::Failed(
+            "SHA-256 verification failed".to_owned(),
+        ));
+    }
+
+    let dst_path = models_dir.join(artifact.unpacked_filename);
+    let unpack_res = gunzip_file(&gz_tmp, &dst_path);
+    let _ = fs::remove_file(&gz_tmp);
+    unpack_res.map_err(|e| DownloadOutcomeError::Failed(format!("unpack error: {e}")))?;
+    Ok(())
+}
+
+fn set_file_phase(phases: &mut Vec<(&'static str, ModelDownloadPhase)>, id: &'static str, st: ModelDownloadPhase) {
+    if let Some((_, slot)) = phases.iter_mut().find(|(pid, _)| *pid == id) {
+        *slot = st;
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn percent_u8(done: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 100;
+    }
+    ((done.saturating_mul(100)) / total).min(100) as u8
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_progress(
+    orch_tx: &Sender<OrchestratorEvent>,
+    live_progress: &Arc<Live<f32>>,
+    status: String,
+    bytes_done: u64,
+    total_bytes: u64,
+    speed_bps: u64,
+    model_statuses: Vec<ModelFileStatus>,
+    file_phases: Vec<(&'static str, ModelDownloadPhase)>,
+) {
+    let frac = if total_bytes == 0 {
+        1.0
+    } else {
+        (bytes_done as f32 / total_bytes as f32).clamp(0.0, 1.0)
+    };
+    live_progress.set(frac);
+    let _ = orch_tx.send(OrchestratorEvent::DownloadProgress {
+        status,
+        bytes_done,
+        total_bytes,
+        speed_bps,
+        model_statuses,
+        file_phases,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_validation_blocks_untrusted_hosts() {
+        assert!(validate_model_url(
+            "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz"
+        )
+        .is_ok());
+        assert!(validate_model_url("http://huggingface.co/TelegramMessenger/TinyASR/x").is_err());
+        assert!(validate_model_url("https://evil.example.com/model.gz").is_err());
+    }
+
+    #[test]
+    fn speed_and_network_error_formatting_work() {
+        assert_eq!(format_speed(0), "Starting...");
+        assert_eq!(format_speed(5 * 1024 * 1024), "5.0 MB/s");
+        assert_eq!(format_speed(64 * 1024), "64 KB/s");
+        let msg = humanize_network_error(&TransportError::Network(
+            "failed to resolve DNS host".to_owned(),
+        ));
+        assert!(msg.contains("offline") || msg.contains("unreachable"));
+    }
+}

@@ -271,31 +271,29 @@ fn transliterate_phonetic(word: &str) -> String {
     let mut units: Vec<Unit> = Vec::with_capacity(chars.len());
     let mut i = 0;
 
-    while i < chars.len() {
-        let c = chars[i];
+    while let Some(&c) = chars.get(i) {
         if let Some(digit) = devanagari_digit(c) {
             units.push(Unit::Literal(digit));
-            i += 1;
+            i = i.saturating_add(1);
             continue;
         }
         if let Some(vowel) = independent_vowel(c) {
             units.push(Unit::Literal(vowel));
-            i += 1;
+            i = i.saturating_add(1);
             continue;
         }
         if let Some(base) = consonant_sound(c) {
             let mut sound = base;
-            let mut idx = i + 1;
-            if idx < chars.len() && chars[idx] == '\u{093C}' {
+            let mut idx = i.saturating_add(1);
+            if chars.get(idx).copied() == Some('\u{093C}') {
                 sound = nukta_variant(c, base);
-                idx += 1;
+                idx = idx.saturating_add(1);
             }
             let mut has_vowel_or_virama = false;
-            if idx < chars.len() {
-                let next = chars[idx];
+            if let Some(&next) = chars.get(idx) {
                 if next == '\u{094D}' {
                     has_vowel_or_virama = true;
-                    idx += 1;
+                    idx = idx.saturating_add(1);
                     units.push(Unit::Consonant {
                         sound,
                         has_vowel_or_virama,
@@ -304,7 +302,7 @@ fn transliterate_phonetic(word: &str) -> String {
                     continue;
                 } else if let Some(matra) = vowel_matra(next) {
                     has_vowel_or_virama = true;
-                    idx += 1;
+                    idx = idx.saturating_add(1);
                     units.push(Unit::Consonant {
                         sound,
                         has_vowel_or_virama,
@@ -324,13 +322,12 @@ fn transliterate_phonetic(word: &str) -> String {
         if let Some(mark) = nasal_or_modifier(c) {
             units.push(Unit::Literal(mark));
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
-    let mut out = String::with_capacity(word.len() * 2);
-    let len = units.len();
-    for idx in 0..len {
-        match units[idx] {
+    let mut out = String::with_capacity(word.len().saturating_mul(2));
+    for (idx, &unit) in units.iter().enumerate() {
+        match unit {
             Unit::Literal(s) => out.push_str(s),
             Unit::Consonant {
                 sound,

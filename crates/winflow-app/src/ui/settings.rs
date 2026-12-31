@@ -8,7 +8,7 @@ use winflow_core::{CapsLockMode, GpuPreference, HudPosition, InjectionMethod, Th
 
 use crate::bridge::AppCommand;
 use crate::gpu::GpuDeviceSummary;
-use crate::theme::{ICON_MIC, WinFlowPalette};
+use crate::theme::{ICON_GLOBE, ICON_KEYBOARD, ICON_MIC, ICON_REFRESH, WinFlowPalette};
 use crate::ui::dashboard::DashboardState;
 use crate::ui::widgets::{
     grouped_card, hairline, page_column, page_header, section_kicker, setting_row,
@@ -23,6 +23,45 @@ pub(crate) fn view(
     live_gpu: Option<&GpuDeviceSummary>,
 ) -> El {
     let cfg = &s.snapshot.settings;
+
+    // 0. Languages & Selective Models quick launcher
+    let lang_summary = format!(
+        "Active: {} · English, Hindi & Hinglish (3 offline languages)",
+        cfg.language.display_name()
+    );
+    let languages_card = grouped_card(p, "settings-languages-card")
+        .child(setting_row(
+            p,
+            "manage-languages-row",
+            "Manage Languages",
+            &lang_summary,
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&ICON_GLOBE, 14.0).color(p.accent))
+                .child(
+                    Button::new("Manage Languages")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut DashboardState| s.languages_modal_open = true)
+                        .build(kit),
+                ),
+        ))
+        .child(hairline(p, "lang-wiz-sep"))
+        .child(setting_row(
+            p,
+            "setup-wizard-row",
+            "First-run setup wizard",
+            "Revisit guided language downloads, mic permissions, and CapsLock testing.",
+            Button::new("Run Setup Wizard")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut DashboardState| {
+                    s.onb_step = crate::ui::onboarding::OnboardingStep::Welcome;
+                    s.show_onboarding = true;
+                })
+                .build(kit),
+        ));
 
     // 1. Trigger
     let caps_idx = match cfg.caps_lock_mode {
@@ -47,7 +86,11 @@ pub(crate) fn view(
         "caps-mode-row",
         "Caps Lock activation mode",
         "Suppresses Windows Caps Lock toggle. Shift + CapsLock toggles real Caps Lock; Esc cancels.",
-        caps_seg,
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(icon(&ICON_KEYBOARD, 14.0).color(p.theme.text_secondary))
+            .child(caps_seg),
     ));
 
     // 2. Delivery & Clipboard
@@ -372,6 +415,12 @@ pub(crate) fn view(
                 .child(
                     col()
                         .gap(space::S2)
+                        .child(section_kicker(p, "Languages"))
+                        .child(languages_card),
+                )
+                .child(
+                    col()
+                        .gap(space::S2)
                         .child(section_kicker(p, "App & Updates"))
                         .child(updates_card),
                 )
@@ -501,6 +550,7 @@ fn build_updates_card(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
                 ))
                 .child(
                     Button::new("Check Again")
+                        .leading(icon(&ICON_REFRESH, 13.0))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut DashboardState| s.send(AppCommand::CheckForUpdates))

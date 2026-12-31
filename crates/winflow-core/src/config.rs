@@ -150,7 +150,7 @@ impl GpuPreference {
     }
 }
 
-pub const CURRENT_CONFIG_VERSION: u32 = 2;
+pub const CURRENT_CONFIG_VERSION: u32 = 3;
 
 fn default_true() -> bool {
     true
@@ -189,6 +189,8 @@ pub struct AppSettings {
     pub max_history_entries: usize,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl Default for AppSettings {
@@ -214,6 +216,7 @@ impl Default for AppSettings {
             launch_at_login: false,
             max_history_entries: default_max_history_entries(),
             auto_check_updates: true,
+            onboarding_completed: false,
         }
     }
 }
@@ -224,16 +227,40 @@ impl AppSettings {
         serde_json::to_string_pretty(self)
     }
 
-    /// Parses settings from JSON, upgrading partial configs with defaults.
+    /// Parses settings from JSON, upgrading partial configs with defaults and clamping bounds.
     pub fn from_json(raw: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(raw)
+        let mut settings: Self = serde_json::from_str(raw)?;
+        settings.sanitize();
+        Ok(settings)
     }
 
-    /// Upgrades pre-`Auto` v0/v1 configs so users get multi-language `Auto` mode out-of-the-box.
+    /// Clamps numeric durations/limits and strips control characters from untrusted config values.
+    pub fn sanitize(&mut self) {
+        self.hold_threshold_ms = self.hold_threshold_ms.clamp(120, 1200);
+        self.toast_duration_ms = self.toast_duration_ms.clamp(800, 6000);
+        self.max_history_entries = self.max_history_entries.clamp(20, 5000);
+        if let Some(id) = self.selected_mic_id.take() {
+            let cleaned: String = id
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(512)
+                .collect();
+            let trimmed = cleaned.trim().to_owned();
+            if !trimmed.is_empty() {
+                self.selected_mic_id = Some(trimmed);
+            }
+        }
+    }
+
+    /// Upgrades pre-v3 persisted configs so existing installations keep their setup and get Auto mode.
     pub fn upgrade_legacy(&mut self) -> bool {
+        self.sanitize();
         if self.config_version < CURRENT_CONFIG_VERSION {
-            if self.language == LanguageMode::English {
+            if self.config_version < 2 && self.language == LanguageMode::English {
                 self.language = LanguageMode::Auto;
+            }
+            if !self.onboarding_completed {
+                self.onboarding_completed = true;
             }
             self.config_version = CURRENT_CONFIG_VERSION;
             return true;
@@ -255,15 +282,27 @@ mod tests {
         assert!(parsed.restore_clipboard_after_paste);
         assert!(!parsed.paste_in_unrecognized_apps);
         assert!(parsed.auto_check_updates);
+        assert!(!parsed.onboarding_completed);
         assert!(parsed.upgrade_legacy());
+        assert!(parsed.onboarding_completed);
         assert_eq!(parsed.language, LanguageMode::Hinglish);
         assert_eq!(parsed.config_version, CURRENT_CONFIG_VERSION);
+
+        let v2_existing = r#"{"config_version": 2, "language": "English"}"#;
+        let mut upgraded_v2 = AppSettings::from_json(v2_existing).expect("parse v2 config");
+        assert!(upgraded_v2.upgrade_legacy());
+        assert!(upgraded_v2.onboarding_completed);
+        assert_eq!(upgraded_v2.language, LanguageMode::English);
 
         let legacy_default = r#"{"language": "English"}"#;
         let mut legacy = AppSettings::from_json(legacy_default).expect("parse legacy config");
         assert!(legacy.upgrade_legacy());
         assert_eq!(legacy.language, LanguageMode::Auto);
         assert_eq!(legacy.gpu_preference, GpuPreference::PreferDiscrete);
+
+        let fresh = AppSettings::default();
+        assert!(!fresh.onboarding_completed);
+        assert_eq!(fresh.config_version, CURRENT_CONFIG_VERSION);
     }
 
     #[test]
@@ -272,5 +311,20 @@ mod tests {
         assert_eq!(LanguageMode::English.cycle_next(), LanguageMode::Hindi);
         assert_eq!(LanguageMode::Hindi.cycle_next(), LanguageMode::Hinglish);
         assert_eq!(LanguageMode::Hinglish.cycle_next(), LanguageMode::Auto);
+    }
+
+    #[test]
+    fn sanitize_clamps_untrusted_config_values() {
+        let raw = r#"{
+            "hold_threshold_ms": 999999,
+            "toast_duration_ms": 1,
+            "max_history_entries": 9999999,
+            "selected_mic_id": "  mic\u0000\u001b1  "
+        }"#;
+        let parsed = AppSettings::from_json(raw).expect("parse untrusted");
+        assert_eq!(parsed.hold_threshold_ms, 1200);
+        assert_eq!(parsed.toast_duration_ms, 800);
+        assert_eq!(parsed.max_history_entries, 5000);
+        assert_eq!(parsed.selected_mic_id.as_deref(), Some("mic1"));
     }
 }

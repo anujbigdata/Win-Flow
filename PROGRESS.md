@@ -1,7 +1,7 @@
 # PROGRESS.md — Win-Flow Build Tracker
 
 **Last Updated:** 2026-12-31  
-**Current Phase:** OpenCode-Style Signed Auto-Updater + Automated GitHub Release Workflow Ready
+**Current Phase:** Liquid Glass UI Overhaul, Floating Pill Redesign & Guided First-Run Onboarding Complete
 
 ---
 
@@ -75,6 +75,25 @@
   - Background updater service in `crates/winflow-app/src/updater.rs` & orchestrator integration in `crates/winflow-app/src/bridge.rs` (silent download/staging, active dictation/model-download guard, orderly hook/audio/tray/ASR teardown on `"Restart to Update"`)
   - Minimalist `App & Updates` UI section (`crates/winflow-app/src/ui/settings.rs`) & sidebar update badge (`crates/winflow-app/src/ui/dashboard.rs`), plus `AppSettings.auto_check_updates` persistence in `crates/winflow-core/src/config.rs`
   - Extended `winflow-pack.rs` (`schema: 1` signed `latest.json`) and created `.github/workflows/release.yml` (`windows-latest`, builds `setup.exe` + `.zip` + `SHA256SUMS.txt` + signed `latest.json` on `v*` tags)
+- [x] **Security Handbook Audit & Hardening (`winflow-core`, `winflow-win32`, `winflow-audio`, `winflow-asr`, `winflow-app`, `scripts/`):**
+  - Enforced semantic IDs/timestamps (`ids.rs`), redacted sensitive `Debug` fields (`TranscriptEntry`, `SnippetEntry`), `16 MiB` bounded JSON reads + `create_new` atomic temp files, and `AppSettings::sanitize()`
+  - Fixed `inject.rs` clipboard OOB `GlobalSize` bound + RAII `GlobalFree`/`GlobalUnlock`, Win+V/Cloud Clipboard exclusion flags, volatile zeroized `SecretText`, `TargetWindowToken` focus-race paste verification, held-modifier release, control/bidi stripping, `caps_hook.rs` FFI `catch_unwind`, and `autostart.rs` path validation
+  - Pinned `%SystemRoot%\System32\{curl.exe,rundll32.exe}` + strict URL validation, added `128 MiB` gzip-bomb caps + constant-time `constant_time_hex_eq` SHA-256 verification, eliminated all production `.expect()`/`unwrap()`/slice-indexing/truncation sites, and enabled release `overflow-checks = true`, `strip = "symbols"`, CI `--locked`, and crate-wide `#![cfg_attr(not(test), deny(clippy::{unwrap_used,expect_used,indexing_slicing,panic}))]`
+- [x] **Phase 1 — Liquid Glass Design System & Unified Vector Icons (`Cargo.toml`, `theme.rs`, `ui/widgets.rs`, `main.rs`, `ui/dashboard.rs`):**
+  - Enabled Rune's opt-in `windows-system-material` feature and window transparency (`app.transparent(true)`) so Windows 11 Acrylic `SystemMaterial::Sidebar` / `SystemMaterial::Glass` / `SystemMaterial::Popover` composite natively behind translucent chrome while content cards keep crisp readability
+  - Added `GlassSpec` material tiers, light-catching `border_gradient` specular rims, inner top highlights, ambient depth shadows, concentric `radii`, and `WinFlowPalette::resolve` honoring `system_dark()`, `system_reduced_transparency()`, `system_increased_contrast()`, `system_contrast()`, and `system_reduced_motion()`
+  - Standardized 21 unified `16×16` stroke vector icons across all menus, charts, controls, and modals
+- [x] **Phase 2 — Non-Activating Floating Dictation Pill Redesign (`ui/hud.rs`, `bridge.rs`, `main.rs`):**
+  - Redesigned floating pill around compact smoked Liquid Glass capsule `[✕ Cancel | 12-band equalizer | ■ Stop]` (`OverlayInput::Regions` + `KeyPolicy::None` + `.hit()` buttons so mouse clicks cancel or stop dictation without stealing editor focus)
+  - Stacked slim translucent live-transcript preview ribbon above the static control capsule, plus Liquid Glass `Processing` and `Copied to clipboard ✓` toast pills
+- [x] **Phase 3 — Main App Screens, Local Offline Insights & Manage Languages Modal (`winflow-core/src/history.rs`, `ui/{dashboard,home,insights,languages,dictionary,settings}.rs`):**
+  - Added purely offline `InsightsReport` / `HistoryStore::insights` aggregation (streaks, 84-day UTC heatmap, target-app breakdown from `DeliveryOutcome`, language split)
+  - Built new `Insights` view (`WPM` semi-circular vector arc gauge, local sessions/fixes card, words proportion bar, target-app horizontal bars, 12-week Sun–Sat heatmap)
+  - Upgraded `Home` (shortcut primer, 3 KPI cards, interactive 4-step starter checklist, spotlight card, searchable history), collapsible `Sidebar` rail, Settings `Manage Languages` launcher, and centered frosted `Manage Languages` modal showing strictly English, Hindi, and Hinglish + Auto-detect
+- [x] **Phase 4 — First-Run Onboarding Wizard & Streaming `rune-http` Language Downloader (`winflow-core/src/config.rs`, `winflow-asr/src/{catalog,engine}.rs`, `winflow-app/src/{downloader,bridge,main}.rs`, `ui/onboarding.rs`):**
+  - Bumped `CURRENT_CONFIG_VERSION` (`2 -> 3`) and added `onboarding_completed: bool` (auto-upgrading legacy `v<=2` installs to `true`, launching fresh `.exe` installs straight into Onboarding even with `--background`)
+  - Implemented 4-step Onboarding (`Welcome` -> `Select English / Hindi / Hinglish` with selective size estimates -> `Streaming Download` -> `Mic & CapsLock Quick Test`) plus partial language pack inference support in `winflow-asr::engine`
+  - Built `downloader.rs` over `rune_update::transport::UreqTransport` (`rune-http` + Windows Schannel TLS, HTTPS-only redirects, `20s` idle read timeout, mid-stream `AtomicBool` cancel cleanup, `MB/s` speed & `%` progress, constant-time SHA-256 verification, `128 MiB` gzip cap, and offline retry/skip recovery)
 - [ ] User interactive live-microphone QA across Desktop (clipboard fallback), Notepad, VS Code, Chrome, Terminal (Hindi, Hinglish, English, mixed multi-turn)
 
 ---
@@ -100,12 +119,13 @@
 | 2026-12-30 | `cargo clippy --no-deps ... -- -D warnings`, `cargo test --workspace`, `cargo build --release -p winflow-app` | Exit 0 (0 clippy warnings; 67 unit + 2 doc tests passed) | `tinyasr` 32+2 (`0.09s`), `winflow-app` 4 (`0.31s`), `winflow-asr` 9 (`1.08s`), `winflow-audio` 4 (`0.00s`), `winflow-core` 14 (`0.01s`), `winflow-win32` 4 (`0.00s`); release `target/release/winflow-app.exe` (`53,816,320` B) |
 | 2026-12-31 | `cargo clippy --offline --no-deps ... -- -D warnings`, `cargo test --offline --workspace`, `cargo run --offline --release --bin winflow-pack` | Exit 0 (0 clippy warnings; 67 unit + 2 doc tests passed) | Built & SHA-256/ZIP-verified `Win-Flow-v0.1.0-windows-x86_64-setup.exe` (`77,432,408` B) and `Win-Flow-v0.1.0-windows-x86_64.zip` (`23,143,841` B) + `SHA256SUMS.txt` |
 | 2026-12-31 | Auto-updater build, clippy, UI snaps, & live sandbox `0.1.0 -> 0.1.1` swap | Exit 0 (0 clippy warnings; 73 unit + 2 doc tests passed; `warnings_count=0`) | Verified Settings dark/light snaps (`settings-update-ready`, `settings-downloading`, `settings`), `--version` pipe output (`Win-Flow 0.1.0 (stable)`), Ed25519/tamper/identity rejection tests, signed `latest.json` (`seq 1000`), and live sandboxed `0.1.0 -> 0.1.1` portable upgrade preserving `config.json` & `models/` |
+| 2026-12-31 | `cargo clippy --no-deps ... -- -D warnings -D clippy::{unwrap_used,expect_used,indexing_slicing,panic} -D clippy::cast_possible_truncation` & `cargo test --locked --workspace` | Exit 0 (0 warnings; 81 unit + 2 doc tests passed) | `tinyasr` 32+2, `winflow-app` 11, `winflow-asr` 11, `winflow-audio` 4, `winflow-core` 17, `winflow-win32` 6; all 12 handbook security findings patched and verified |
+| 2026-12-31 | `cargo clippy --no-deps -p winflow-core -p winflow-win32 -p winflow-audio -p winflow-asr -p winflow-app --all-targets -- -D warnings`, `cargo test --locked --workspace`, `cargo check --release -p winflow-app`, & headless DX12 snaps (`--tree` warning check across HUD/Dashboard/Modal/Onboarding) | Exit 0 (0 clippy warnings; 84 unit + 2 doc tests passed; release checked) | `tinyasr` 32+2, `winflow-app` 13, `winflow-asr` 11, `winflow-audio` 4, `winflow-core` 18, `winflow-win32` 6; verified `warnings: []` across `final_home.json`, `final_hud.json`, `phase4_onb_*.json`, `phase3_home_light.json`, `phase3_lang_modal_light.json`, `phase3_insights_light.json` |
 
 ---
 
 ## Next Resume Step
 
-Commit the auto-updater changes and cut your first auto-updatable release (`v0.1.1`):
-1. Commit changes (`git add ... && git commit`) and ensure `WINFLOW_UPDATE_SIGNING_KEY` secret is set on GitHub (`anujbigdata/Win-Flow`).
-2. To ship `v0.1.1` via `.github/workflows/release.yml`, bump `[workspace.package] version = "0.1.1"` in `Cargo.toml`, commit, then `git tag v0.1.1 && git push origin main --tags`.
-3. Optionally attach the signed `v0.1.0` `latest.json` + new `setup.exe`/`.zip` built from this commit so `v0.1.0` users auto-update directly to `v0.1.1` on launch.
+Test the full Liquid Glass UI, floating pill `[✕] / [■]` click controls, and First-Run Onboarding Wizard interactively, then package/release `v0.1.1`:
+1. Remove or temporarily move `%LOCALAPPDATA%\WinFlow\config.json` & `%LOCALAPPDATA%\WinFlow\models\` in a test profile if you want to walk through first-run Onboarding end-to-end (or click **Settings -> Run Setup Wizard**).
+2. Commit updated code (`git add ... && git commit`), bump `[workspace.package] version = "0.1.1"` when ready, and package/publish via `winflow-pack` or `.github/workflows/release.yml`.

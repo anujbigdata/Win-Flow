@@ -15,6 +15,15 @@
 //!   --out-dir <dir>            Output directory (default: target/bundle)
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )
+)]
 
 #[cfg(not(target_os = "windows"))]
 fn main() {
@@ -106,7 +115,7 @@ Quick Start (Portable Edition)
     pub(super) fn run() -> Result<(), String> {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().map(String::as_str) == Some("keygen") {
-            return run_keygen(&args[1..]);
+            return run_keygen(args.get(1..).unwrap_or(&[]));
         }
         let opts = parse_pack_args(&args)?;
         run_pack(opts)
@@ -123,8 +132,8 @@ Quick Start (Portable Edition)
         let mut out_path: Option<PathBuf> = None;
         let mut force = false;
         let mut i = 0;
-        while i < args.len() {
-            match args[i].as_str() {
+        while let Some(arg) = args.get(i) {
+            match arg.as_str() {
                 "--out" | "-o" => out_path = Some(PathBuf::from(next_arg(args, &mut i, "--out")?)),
                 "--force" => force = true,
                 other => return Err(format!("unknown keygen flag `{other}`")),
@@ -147,9 +156,17 @@ Quick Start (Portable Edition)
 
         let kp = generate_keypair().map_err(|e| format!("keygen failed: {e}"))?;
         let seed_b64 = kp.secret_key_base64();
-        let tmp = out_path.with_extension("tmp");
-        fs::write(&tmp, format!("{}\n", *seed_b64).as_bytes())
+        let tmp = out_path.with_extension(format!("{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("creating key seed `{}`: {e}", tmp.display()))?;
+        f.write_all(format!("{}\n", *seed_b64).as_bytes())
+            .and_then(|_| f.sync_all())
             .map_err(|e| format!("writing key seed `{}`: {e}", tmp.display()))?;
+        drop(f);
         fs::rename(&tmp, &out_path)
             .map_err(|e| format!("installing key seed `{}`: {e}", out_path.display()))?;
 
@@ -171,8 +188,8 @@ Quick Start (Portable Edition)
             write_manifest: false,
         };
         let mut i = 0;
-        while i < args.len() {
-            match args[i].as_str() {
+        while let Some(arg) = args.get(i) {
+            match arg.as_str() {
                 "--sequence" => {
                     let raw = next_arg(args, &mut i, "--sequence")?;
                     opts.sequence = raw
@@ -267,7 +284,7 @@ Quick Start (Portable Edition)
                 _ => Err(format!("invalid base64 byte: {}", b as char)),
             }
         };
-        let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+        let mut out = Vec::with_capacity(bytes.as_chunks::<4>().0.len().saturating_mul(3));
         for chunk in bytes.as_chunks::<4>().0 {
             let pad = usize::from(chunk[2] == b'=') + usize::from(chunk[3] == b'=');
             let a = decode_char(chunk[0])?;
@@ -286,12 +303,12 @@ Quick Start (Portable Edition)
                 | (u32::from(b) << 12)
                 | (u32::from(c) << 6)
                 | u32::from(d);
-            out.push((triple >> 16) as u8);
+            out.push(((triple >> 16) & 0xFF) as u8);
             if pad < 2 {
-                out.push((triple >> 8) as u8);
+                out.push(((triple >> 8) & 0xFF) as u8);
             }
             if pad == 0 {
-                out.push(triple as u8);
+                out.push((triple & 0xFF) as u8);
             }
         }
         Ok(out)

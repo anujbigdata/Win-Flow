@@ -3,6 +3,7 @@
 use crate::config::{AppSettings, CapsLockMode, HinglishScript, InjectionMethod, LanguageMode};
 use crate::dictionary::DictionaryStore;
 use crate::history::{DeliveryOutcome, TranscriptEntry, compute_wpm, count_words};
+use crate::ids::{DurationMs, TranscriptId, UnixMs};
 
 /// Classification of the active Windows foreground target captured when dictation runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,8 +60,8 @@ pub enum MachineInput {
         raw_text: String,
         detected_lang_code: String,
         resolved_language: LanguageMode,
-        duration_ms: u64,
-        created_at_unix_ms: u64,
+        duration_ms: DurationMs,
+        created_at_unix_ms: UnixMs,
         now_ms: u64,
     },
     AsrFailed { message: String, now_ms: u64 },
@@ -101,8 +102,8 @@ struct AsrCompletion {
     raw_text: String,
     detected_lang_code: String,
     resolved_language: LanguageMode,
-    duration_ms: u64,
-    created_at_unix_ms: u64,
+    duration_ms: DurationMs,
+    created_at_unix_ms: UnixMs,
     now_ms: u64,
 }
 
@@ -134,7 +135,8 @@ pub struct DictationMachine {
 }
 
 impl DictationMachine {
-    pub fn new(settings: AppSettings) -> Self {
+    pub fn new(mut settings: AppSettings) -> Self {
+        settings.sanitize();
         Self {
             settings,
             phase: Phase::Idle,
@@ -162,7 +164,8 @@ impl DictationMachine {
         let mut effects = Vec::new();
 
         match input {
-            MachineInput::UpdateSettings(next) => {
+            MachineInput::UpdateSettings(mut next) => {
+                next.sanitize();
                 self.settings = next;
             }
             MachineInput::CycleLanguage => {
@@ -466,7 +469,7 @@ impl DictationMachine {
 
         let formatted = dictionary.apply(&raw_text);
         if formatted.trim().is_empty() {
-            if duration_ms >= 900 {
+            if duration_ms.get() >= 900 {
                 let expires_ms = now_ms.saturating_add(self.settings.toast_duration_ms.min(1800));
                 self.phase = Phase::Toast { expires_ms };
                 effects.push(MachineEffect::HudChanged(HudPresentation::Toast {
@@ -486,7 +489,7 @@ impl DictationMachine {
         let delivery = self.resolve_delivery(target_snapshot, &formatted, now_ms, effects);
 
         effects.push(MachineEffect::RecordTranscript(TranscriptEntry {
-            id: 0,
+            id: TranscriptId::ZERO,
             created_at_unix_ms,
             language: resolved_language,
             detected_lang_code,
@@ -609,8 +612,8 @@ mod tests {
                 raw_text: "Open win flow now.".to_owned(),
                 detected_lang_code: "en".to_owned(),
                 resolved_language: LanguageMode::English,
-                duration_ms: 500,
-                created_at_unix_ms: 1_700_000_000_000,
+                duration_ms: DurationMs::new(500),
+                created_at_unix_ms: UnixMs::new(1_700_000_000_000),
                 now_ms: 680,
             },
             &dict,
@@ -659,8 +662,8 @@ mod tests {
                 raw_text: "Note to self".to_owned(),
                 detected_lang_code: "en".to_owned(),
                 resolved_language: LanguageMode::English,
-                duration_ms: 2_000,
-                created_at_unix_ms: 1_700_000_002_000,
+                duration_ms: DurationMs::new(2_000),
+                created_at_unix_ms: UnixMs::new(1_700_000_002_000),
                 now_ms: 3_080,
             },
             &dict,
@@ -709,8 +712,8 @@ mod tests {
                 raw_text: "   ".to_owned(),
                 detected_lang_code: "en".to_owned(),
                 resolved_language: LanguageMode::English,
-                duration_ms: 400,
-                created_at_unix_ms: 1_700_000_005_000,
+                duration_ms: DurationMs::new(400),
+                created_at_unix_ms: UnixMs::new(1_700_000_005_000),
                 now_ms: 950,
             },
             &dict,
@@ -733,8 +736,8 @@ mod tests {
                 raw_text: "Hello".to_owned(),
                 detected_lang_code: "en".to_owned(),
                 resolved_language: LanguageMode::English,
-                duration_ms: 400,
-                created_at_unix_ms: 1_700_000_001_000,
+                duration_ms: DurationMs::new(400),
+                created_at_unix_ms: UnixMs::new(1_700_000_001_000),
                 now_ms: 550,
             },
             &dict,
@@ -819,8 +822,8 @@ mod tests {
                 raw_text: String::new(),
                 detected_lang_code: "hi".to_owned(),
                 resolved_language: LanguageMode::Auto,
-                duration_ms: 1_400,
-                created_at_unix_ms: 1_700_000_000_000,
+                duration_ms: DurationMs::new(1_400),
+                created_at_unix_ms: UnixMs::new(1_700_000_000_000),
                 now_ms: 1_560,
             },
             &dict,

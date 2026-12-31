@@ -1,27 +1,37 @@
-//! Minimalist dashboard shell: clean sidebar, quiet utility strip, and centered editorial views.
+//! Minimalist Liquid Glass dashboard shell: collapsible sidebar, top utility bar,
+//! centered editorial views, and Manage Languages modal overlay.
 
-use rune::tok::{radius, space};
+use rune::tok::space;
 use rune::wgpu::Backend;
-use rune::{Cx, DeviceType, El, TextEdit, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{
+    Cursor, Cx, DeviceType, El, SystemMaterial, TextEdit, TextStyle, Transition, Tx, col, el,
+    icon, row, text,
+};
 use rune_kit::shell::{Sidebar, SidebarRow};
 use rune_kit::{Button, ButtonVariant, Card, ControlSize, Keybind, KeybindVariant, Kit};
 use winflow_asr::ModelsLoadState;
 use winflow_core::{
-    AppSettings, DeliveryOutcome, HistoryStore, LanguageMode, ThemePreference, TranscriptEntry,
+    AppSettings, DeliveryOutcome, DurationMs, HistoryStore, LanguageMode, TranscriptEntry,
+    TranscriptId, UnixMs,
 };
 
 use crate::bridge::{AppBridge, AppCommand, UiSnapshot};
+use crate::downloader::ModelDownloadPhase;
 use crate::gpu::GpuDeviceSummary;
 use crate::theme::{
-    ICON_BOOK, ICON_GLOBE, ICON_HOME, ICON_SLIDERS, ICON_WAVE, WinFlowPalette, app_kit,
+    ICON_BOOK, ICON_CHEVRON_RIGHT, ICON_GLOBE, ICON_HOME, ICON_INSIGHTS, ICON_SLIDERS, ICON_WAVE,
+    WinFlowPalette, app_kit_for, radii,
 };
-use crate::ui::widgets::status_pill;
+use crate::ui::languages::build_manage_languages_modal;
+use crate::ui::onboarding::OnboardingStep;
+use crate::ui::widgets::{GlassTier, apply_window_glass_material, glass_modal_overlay, status_pill};
 use crate::updater::UpdatePhase;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum NavTab {
     #[default]
     Home,
+    Insights,
     Languages,
     Dictionary,
     Settings,
@@ -31,6 +41,7 @@ impl NavTab {
     const fn label(self) -> &'static str {
         match self {
             Self::Home => "Home",
+            Self::Insights => "Insights",
             Self::Languages => "Languages",
             Self::Dictionary => "Dictionary",
             Self::Settings => "Settings",
@@ -40,9 +51,18 @@ impl NavTab {
 
 pub(crate) struct DashboardState {
     pub tab: NavTab,
+    pub insights_subtab: usize,
+    pub languages_modal_open: bool,
+    pub sidebar_collapsed: bool,
+    pub show_onboarding: bool,
+    pub onb_step: OnboardingStep,
+    pub onb_english: bool,
+    pub onb_hindi: bool,
+    pub onb_hinglish: bool,
     pub snapshot: UiSnapshot,
     pub bridge: AppBridge,
     pub history_search: TextEdit,
+    pub language_search: TextEdit,
     pub dict_spoken: TextEdit,
     pub dict_written: TextEdit,
     pub snippet_trigger: TextEdit,
@@ -51,11 +71,21 @@ pub(crate) struct DashboardState {
 
 impl DashboardState {
     pub(crate) fn new(bridge: AppBridge, snapshot: UiSnapshot) -> Self {
+        let show_onboarding = !snapshot.settings.onboarding_completed;
         Self {
             tab: NavTab::Home,
+            insights_subtab: 0,
+            languages_modal_open: false,
+            sidebar_collapsed: false,
+            show_onboarding,
+            onb_step: OnboardingStep::Welcome,
+            onb_english: true,
+            onb_hindi: true,
+            onb_hinglish: true,
             snapshot,
             bridge,
             history_search: TextEdit::new(""),
+            language_search: TextEdit::new(""),
             dict_spoken: TextEdit::new(""),
             dict_written: TextEdit::new(""),
             snippet_trigger: TextEdit::new(""),
@@ -82,9 +112,18 @@ pub(crate) type AppScene = (&'static str, fn(&mut DashboardState));
 
 pub(crate) const APP_SCENES: &[AppScene] = &[
     ("home", scene_home),
+    ("insights", |s| {
+        scene_home(s);
+        s.tab = NavTab::Insights;
+    }),
     ("languages", |s| {
         scene_home(s);
         s.tab = NavTab::Languages;
+    }),
+    ("languages-modal", |s| {
+        scene_home(s);
+        s.tab = NavTab::Settings;
+        s.languages_modal_open = true;
     }),
     ("dictionary", |s| {
         scene_home(s);
@@ -117,61 +156,157 @@ pub(crate) const APP_SCENES: &[AppScene] = &[
         s.snapshot.update.progress_frac = 444;
         s.bridge.update_progress().set(0.444);
     }),
+    ("onboarding-welcome", |s| {
+        scene_home(s);
+        s.show_onboarding = true;
+        s.onb_step = OnboardingStep::Welcome;
+    }),
+    ("onboarding-languages", |s| {
+        scene_home(s);
+        s.show_onboarding = true;
+        s.onb_step = OnboardingStep::SelectLanguages;
+        if let Some(m) = s.snapshot.model_statuses.get_mut(0) {
+            m.present = false;
+        }
+    }),
+    ("onboarding-downloading", |s| {
+        scene_home(s);
+        s.show_onboarding = true;
+        s.onb_step = OnboardingStep::DownloadModels;
+        s.snapshot.downloading_models = true;
+        s.snapshot.download_bytes_done = 37_200_000;
+        s.snapshot.download_bytes_total = 71_776_200;
+        s.snapshot.download_speed_bps = 6_400_000;
+        s.snapshot.download_status = Some("Downloading hi-mr-ur.tzf.gz (2/5) · 48%".to_owned());
+        s.bridge.model_dl_progress().set(0.52);
+        for m in &mut s.snapshot.model_statuses {
+            if m.id == "asr-hi" || m.id == "vad" || m.id == "lid" || m.id == "para" {
+                m.present = false;
+            }
+        }
+        s.snapshot.download_file_phases = vec![
+            ("asr-en", ModelDownloadPhase::Installed),
+            ("asr-hi", ModelDownloadPhase::Downloading { percent: 48 }),
+            ("vad", ModelDownloadPhase::Pending),
+            ("lid", ModelDownloadPhase::Pending),
+            ("para", ModelDownloadPhase::Pending),
+        ];
+    }),
+    ("onboarding-offline-error", |s| {
+        scene_home(s);
+        s.show_onboarding = true;
+        s.onb_step = OnboardingStep::DownloadModels;
+        s.snapshot.downloading_models = false;
+        s.snapshot.download_bytes_done = 0;
+        s.snapshot.download_bytes_total = 71_776_200;
+        s.snapshot.download_status = Some("Download failed".to_owned());
+        s.snapshot.download_error = Some(
+            "You appear to be offline or HuggingFace is unreachable right now. Check your internet connection and retry.".to_owned(),
+        );
+        for m in &mut s.snapshot.model_statuses {
+            m.present = false;
+        }
+        s.snapshot.download_file_phases = vec![
+            ("asr-en", ModelDownloadPhase::Failed("Offline".to_owned())),
+            ("asr-hi", ModelDownloadPhase::Pending),
+            ("vad", ModelDownloadPhase::Pending),
+            ("lid", ModelDownloadPhase::Pending),
+            ("para", ModelDownloadPhase::Pending),
+        ];
+    }),
+    ("onboarding-test", |s| {
+        scene_home(s);
+        s.show_onboarding = true;
+        s.onb_step = OnboardingStep::MicAndTest;
+        s.snapshot.caps_test_detected = true;
+        s.bridge.mic_test_level().set(0.62);
+    }),
 ];
 
 fn scene_home(s: &mut DashboardState) {
+    // Use real epoch offsets near 2026-12 so streak heatmap + Insights breakdown populate cleanly.
+    const DAY_MS: u64 = 86_400_000;
+    let now_base: u64 = 1_798_660_000_000;
     let mut history = HistoryStore::default();
-    history.push(
-        TranscriptEntry {
-            id: 1,
-            created_at_unix_ms: 0,
-            language: LanguageMode::Hinglish,
-            detected_lang_code: "hi".to_owned(),
-            text: "Kal subah 10 baje architecture review schedule kar dena, please.".to_owned(),
-            raw_text: "kal subah 10 baje architecture review schedule kar dena please".to_owned(),
-            duration_ms: 4_100,
-            word_count: 11,
-            wpm: 161,
-            delivery: DeliveryOutcome::Pasted {
-                app_name: "VS Code".to_owned(),
+    let samples: [(&str, LanguageMode, &str, u64, &str, bool); 6] = [
+        (
+            "Kal subah 10 baje architecture review schedule kar dena, please.",
+            LanguageMode::Hinglish,
+            "hi",
+            0,
+            "VS Code",
+            true,
+        ),
+        (
+            "Everything runs completely offline with selective TinyASR models.",
+            LanguageMode::English,
+            "en",
+            DAY_MS,
+            "Chrome",
+            true,
+        ),
+        (
+            "नमस्ते, आज का काम समय पर पूरा हो जाएगा।",
+            LanguageMode::Hindi,
+            "hi-Deva",
+            DAY_MS * 2,
+            "Notepad",
+            true,
+        ),
+        (
+            "Push to talk works seamlessly inside terminals and editors.",
+            LanguageMode::English,
+            "en",
+            DAY_MS * 3,
+            "Windows Terminal",
+            true,
+        ),
+        (
+            "Copied fallback keeps transcripts safe whenever no editor is open.",
+            LanguageMode::Auto,
+            "en",
+            DAY_MS * 5,
+            "Desktop",
+            false,
+        ),
+        (
+            "Meeting notes finalize karke team ko send kar do.",
+            LanguageMode::Hinglish,
+            "hi",
+            DAY_MS * 7,
+            "VS Code",
+            true,
+        ),
+    ];
+
+    for (idx, (phrase, lang, code, age, app_name, pasted)) in samples.into_iter().enumerate() {
+        let wc = winflow_core::count_words(phrase);
+        let dur_ms = (wc as u64 * 360).max(1_800);
+        history.push(
+            TranscriptEntry {
+                id: TranscriptId::new((idx as u64) + 1),
+                created_at_unix_ms: UnixMs::new(now_base.saturating_sub(age)),
+                language: lang,
+                detected_lang_code: code.to_owned(),
+                text: phrase.to_owned(),
+                raw_text: phrase.to_lowercase(),
+                duration_ms: DurationMs::new(dur_ms),
+                word_count: wc,
+                wpm: winflow_core::compute_wpm(wc, DurationMs::new(dur_ms)),
+                delivery: if pasted {
+                    DeliveryOutcome::Pasted {
+                        app_name: app_name.to_owned(),
+                    }
+                } else {
+                    DeliveryOutcome::CopiedToClipboard {
+                        reason: app_name.to_owned(),
+                    }
+                },
             },
-        },
-        200,
-    );
-    history.push(
-        TranscriptEntry {
-            id: 2,
-            created_at_unix_ms: 0,
-            language: LanguageMode::English,
-            detected_lang_code: "en".to_owned(),
-            text: "Everything runs completely offline with selective TinyASR models.".to_owned(),
-            raw_text: "everything runs completely offline with selective tinyasr models".to_owned(),
-            duration_ms: 3_500,
-            word_count: 9,
-            wpm: 154,
-            delivery: DeliveryOutcome::CopiedToClipboard {
-                reason: "Desktop".to_owned(),
-            },
-        },
-        200,
-    );
-    history.push(
-        TranscriptEntry {
-            id: 3,
-            created_at_unix_ms: 0,
-            language: LanguageMode::Hindi,
-            detected_lang_code: "hi-Deva".to_owned(),
-            text: "नमस्ते, आज का काम समय पर पूरा हो जाएगा।".to_owned(),
-            raw_text: "नमस्ते आज का काम समय पर पूरा हो जाएगा".to_owned(),
-            duration_ms: 3_200,
-            word_count: 8,
-            wpm: 150,
-            delivery: DeliveryOutcome::Pasted {
-                app_name: "Notepad".to_owned(),
-            },
-        },
-        200,
-    );
+            200,
+        );
+    }
+
     s.snapshot.history = history;
     s.snapshot.dictionary.add_entry("tiny asr", "TinyASR", false);
     s.snapshot.dictionary.add_entry("win flow", "Win-Flow", false);
@@ -193,26 +328,38 @@ fn scene_home(s: &mut DashboardState) {
 }
 
 pub(crate) fn dashboard_view(s: &DashboardState, cx: &mut Cx<DashboardState>) -> El {
-    let dark = match s.snapshot.settings.theme {
-        ThemePreference::System => cx.system_dark(),
-        ThemePreference::Dark => true,
-        ThemePreference::Light => false,
-    };
-    let p = WinFlowPalette::for_dark(dark);
-    let kit = app_kit(dark);
+    let p = WinFlowPalette::resolve(cx, s.snapshot.settings.theme);
+    let kit = app_kit_for(&p);
+
+    if s.show_onboarding {
+        return crate::ui::onboarding::view(s, &p, &kit);
+    }
+
     let live_gpu = cx.gpu_adapter_info().map(GpuDeviceSummary::from_info);
 
     let sidebar_panel = build_sidebar(s, &p, &kit, live_gpu.as_ref());
     let content_pane = build_content_pane(s, &p, &kit, live_gpu.as_ref());
 
-    row()
+    let mut shell = row()
         .key("dashboard-root")
         .w_full()
         .h_full()
-        .fill(p.canvas)
         .child(sidebar_panel)
         .child(el().w(1.0).h_full().fill(p.hairline).a11y_hidden())
-        .child(content_pane)
+        .child(content_pane);
+
+    if s.languages_modal_open {
+        let modal_body = build_manage_languages_modal(s, &p, &kit);
+        shell = shell.child(glass_modal_overlay(
+            &p,
+            "manage-languages-modal",
+            760.0,
+            |s| s.languages_modal_open = false,
+            modal_body,
+        ));
+    }
+
+    shell
 }
 
 fn build_sidebar(
@@ -221,37 +368,76 @@ fn build_sidebar(
     kit: &Kit,
     live_gpu: Option<&GpuDeviceSummary>,
 ) -> El {
-    let brand_header = row()
-        .key("brand-row")
-        .w_full()
-        .py(8.0)
-        .px(4.0)
-        .gap(10.0)
-        .center_y()
-        .child(
-            el().size(28.0, 28.0)
-                .radius(8.0)
-                .center()
-                .fill(p.accent_soft)
-                .child(icon(&ICON_WAVE, 15.0).color(p.accent)),
-        )
-        .child(
-            col()
-                .gap(1.0)
-                .child(
-                    text("Win-Flow")
-                        .font(TextStyle::new(14.5, 600.0).lh(18.0))
-                        .color(p.theme.text),
-                )
-                .child(
-                    text("Local voice engine")
-                        .font(TextStyle::new(11.0, 400.0).lh(14.0))
-                        .color(p.theme.text_secondary),
-                ),
-        );
+    let compact = s.sidebar_collapsed;
+
+    let brand_header = if compact {
+        row()
+            .key("brand-row-compact")
+            .w_full()
+            .py(8.0)
+            .center()
+            .child(
+                el().size(32.0, 32.0)
+                    .radius(9.0)
+                    .continuous_corners()
+                    .center()
+                    .fill(p.accent_soft)
+                    .cursor(Cursor::Pointer)
+                    .on_press(|s: &mut DashboardState| s.sidebar_collapsed = false)
+                    .child(icon(&ICON_WAVE, 16.0).color(p.accent)),
+            )
+    } else {
+        row()
+            .key("brand-row")
+            .w_full()
+            .py(8.0)
+            .px(4.0)
+            .center_y()
+            .justify_between()
+            .child(
+                row()
+                    .gap(10.0)
+                    .center_y()
+                    .child(
+                        el().size(28.0, 28.0)
+                            .radius(8.0)
+                            .continuous_corners()
+                            .center()
+                            .fill(p.accent_soft)
+                            .child(icon(&ICON_WAVE, 15.0).color(p.accent)),
+                    )
+                    .child(
+                        col()
+                            .gap(1.0)
+                            .child(
+                                text("Win-Flow")
+                                    .font(TextStyle::new(14.5, 600.0).lh(18.0))
+                                    .color(p.theme.text),
+                            )
+                            .child(
+                                text("Offline voice engine")
+                                    .font(TextStyle::new(11.0, 400.0).lh(14.0))
+                                    .color(p.theme.text_secondary),
+                            ),
+                    ),
+            )
+            .child(
+                el().role("button")
+                    .label("Collapse sidebar")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .center()
+                    .hover(p.theme.hover)
+                    .on_press(|s: &mut DashboardState| s.sidebar_collapsed = true)
+                    .child(icon(&ICON_CHEVRON_RIGHT, 12.0).color(p.theme.text_secondary)),
+            )
+    };
 
     let nav_items = [
         (NavTab::Home, &ICON_HOME),
+        (NavTab::Insights, &ICON_INSIGHTS),
         (NavTab::Languages, &ICON_GLOBE),
         (NavTab::Dictionary, &ICON_BOOK),
         (NavTab::Settings, &ICON_SLIDERS),
@@ -259,22 +445,23 @@ fn build_sidebar(
 
     let mut sb = Sidebar::new()
         .label("Win-Flow Navigation")
-        .inset(12.0)
-        .header_gap(4.0)
+        .inset(if compact { 10.0 } else { 12.0 })
+        .header_gap(6.0)
         .header_padding(12.0, 14.0)
         .row_gap(3.0)
         .header(brand_header);
 
     for (tab, glyph) in nav_items {
         let selected = s.tab == tab;
-        let mut row_builder = SidebarRow::new(tab.label())
+        let label = if compact { "" } else { tab.label() };
+        let mut row_builder = SidebarRow::new(label)
             .icon(glyph)
-            .height(34.0)
+            .height(36.0)
             .selected(selected)
             .on_select(move |state: &mut DashboardState, _| {
                 state.tab = tab;
             });
-        if tab == NavTab::Settings && s.snapshot.update.has_actionable_update() {
+        if !compact && tab == NavTab::Settings && s.snapshot.update.has_actionable_update() {
             row_builder = row_builder.trailing(
                 el().key("settings-update-dot")
                     .size(7.0, 7.0)
@@ -286,13 +473,14 @@ fn build_sidebar(
         sb = sb.child(row_el);
     }
 
-    sb = sb.footer(build_sidebar_dock(s, p, kit, live_gpu));
+    sb = sb.footer(build_sidebar_dock(s, p, kit, live_gpu, compact));
 
-    el().key("sidebar-pane")
-        .w(224.0)
+    let sidebar_box = el()
+        .key("sidebar-pane")
+        .w(if compact { 68.0 } else { 228.0 })
         .h_full()
-        .fill(p.sidebar_bg)
-        .child(sb.build(kit))
+        .child(sb.build(kit));
+    apply_window_glass_material(sidebar_box, p, SystemMaterial::Sidebar, GlassTier::Sidebar)
 }
 
 fn build_sidebar_dock(
@@ -300,6 +488,7 @@ fn build_sidebar_dock(
     p: &WinFlowPalette,
     kit: &Kit,
     live_gpu: Option<&GpuDeviceSummary>,
+    compact: bool,
 ) -> El {
     let (dot_color, status_text) = if s.snapshot.is_listening {
         (p.recording_dot, "Listening...")
@@ -311,6 +500,35 @@ fn build_sidebar_dock(
             ModelsLoadState::Error(_) => (p.danger, "Model error"),
         }
     };
+
+    if compact {
+        return col()
+            .key("sidebar-dock-compact")
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .child(el().size(8.0, 8.0).radius(4.0).fill(dot_color))
+            .child(
+                el().role("button")
+                    .label(if s.snapshot.is_listening {
+                        "Stop dictation"
+                    } else {
+                        "Start dictation"
+                    })
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .size(38.0, 38.0)
+                    .radius(radii::PILL)
+                    .center()
+                    .fill(if s.snapshot.is_listening {
+                        p.danger
+                    } else {
+                        p.cta_bg
+                    })
+                    .on_press(|s: &mut DashboardState| s.send(AppCommand::ToggleDictationFromUi))
+                    .child(icon(&ICON_WAVE, 15.0).color(p.cta_fg)),
+            );
+    }
 
     let trigger_btn = Button::new(if s.snapshot.is_listening {
         "Stop Dictation"
@@ -418,19 +636,17 @@ fn build_content_pane(
         .child(
             row()
                 .role("button")
-                .label("Switch recognition language")
+                .label("Manage recognition languages")
                 .focusable(true)
-                .radius(radius::MD)
+                .cursor(Cursor::Pointer)
+                .radius(radii::PILL)
+                .continuous_corners()
                 .hover(p.theme.hover)
-                .on_press(|s: &mut DashboardState| s.send(AppCommand::CycleLanguage))
+                .on_press(|s: &mut DashboardState| s.languages_modal_open = true)
                 .child(status_pill(p.accent, lang_label, p.surface_subtle, p.theme.text)),
         );
 
-    let mut page_area = col()
-        .key("page-host")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0);
+    let mut page_area = col().key("page-host").w_full().grow(1.0).min_h(0.0);
 
     if let Some(err) = s
         .snapshot
@@ -449,13 +665,18 @@ fn build_content_pane(
         );
     }
 
-    let tab_body = match s.tab {
+    let raw_body = match s.tab {
         NavTab::Home => crate::ui::home::view(s, p, kit),
+        NavTab::Insights => crate::ui::insights::view(s, p),
         NavTab::Languages => crate::ui::languages::view(s, p, kit),
         NavTab::Dictionary => crate::ui::dictionary::view(s, p, kit),
         NavTab::Settings => crate::ui::settings::view(s, p, kit, live_gpu),
-    }
-    .transition(Transition::opacity());
+    };
+    let tab_body = if p.a11y.reduced_motion {
+        raw_body
+    } else {
+        raw_body.transition(Transition::opacity())
+    };
 
     page_area = page_area.child(tab_body);
 
@@ -465,13 +686,22 @@ fn build_content_pane(
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
+        .fill(p.canvas)
         .child(top_strip)
         .child(el().w_full().h(1.0).fill(p.hairline).a11y_hidden())
         .child(page_area)
 }
 
-pub(crate) fn dashboard_on_key(_s: &mut DashboardState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn dashboard_on_key(s: &mut DashboardState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
+        rune::Key::Escape if s.languages_modal_open => {
+            s.languages_modal_open = false;
+            true
+        }
+        rune::Key::Command('l') => {
+            s.send(AppCommand::CycleLanguage);
+            true
+        }
         rune::Key::Command('w') => {
             tx.close_window();
             true
@@ -479,5 +709,3 @@ pub(crate) fn dashboard_on_key(_s: &mut DashboardState, ev: &rune::KeyEvent, tx:
         _ => false,
     }
 }
-
-

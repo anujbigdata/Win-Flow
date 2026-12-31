@@ -8,9 +8,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use tinyasr::{DEFAULT_BEAM, Event, Models, Options, Session, Transcription, Word, lid};
-use winflow_core::{HinglishScript, LanguageMode};
+use winflow_core::{DurationMs, HinglishScript, LanguageMode, SessionId};
 
-use crate::catalog::{ModelPaths, all_unpacked_present, missing_artifacts};
+use crate::catalog::{ModelPaths, core_and_any_pack_present, missing_artifacts};
 use crate::postprocess::{format_transcript, join_words};
 
 const MAX_AUTO_AUDIO_SAMPLES: usize = tinyasr::SAMPLE_RATE as usize * 90;
@@ -40,21 +40,21 @@ pub enum AsrCommand {
         low_ram_mode: bool,
     },
     StartSession {
-        session_id: u64,
+        session_id: SessionId,
         language: LanguageMode,
         hinglish_script: HinglishScript,
         auto_lid: bool,
         context_phrases: Vec<String>,
     },
     PushAudio {
-        session_id: u64,
+        session_id: SessionId,
         samples_16k: Vec<f32>,
     },
     FinishSession {
-        session_id: u64,
+        session_id: SessionId,
     },
     CancelSession {
-        session_id: u64,
+        session_id: SessionId,
     },
     Shutdown,
 }
@@ -64,19 +64,19 @@ pub enum AsrCommand {
 pub enum AsrWorkerEvent {
     ModelsState(ModelsLoadState),
     Partial {
-        session_id: u64,
+        session_id: SessionId,
         text: String,
     },
     Finished {
-        session_id: u64,
+        session_id: SessionId,
         raw_text: String,
         formatted_text: String,
         detected_lang_code: String,
         resolved_language: LanguageMode,
-        duration_ms: u64,
+        duration_ms: DurationMs,
     },
     Failed {
-        session_id: u64,
+        session_id: SessionId,
         message: String,
     },
 }
@@ -140,44 +140,49 @@ struct LoadedModels {
 
 impl LoadedModels {
     fn load(models_dir: &Path, low_ram_mode: bool) -> Result<Self, String> {
-        if !all_unpacked_present(models_dir) {
+        if !core_and_any_pack_present(models_dir) {
             let missing = missing_artifacts(models_dir)
                 .into_iter()
                 .map(|a| a.unpacked_filename)
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(format!("Missing model files: {missing}"));
+            return Err(format!("Missing core speech model files: {missing}"));
         }
 
         let paths = ModelPaths::from_dir(models_dir);
         let threads = inference_threads();
 
-        let en = if low_ram_mode {
-            None
-        } else {
+        let en = if !low_ram_mode && paths.en_asr.is_file() {
             Some(load_asr_pack(&paths.en_asr, &paths, threads)?)
-        };
-        let hi = if low_ram_mode {
-            None
         } else {
+            None
+        };
+        let hi = if !low_ram_mode && paths.hi_asr.is_file() {
             Some(load_asr_pack(&paths.hi_asr, &paths, threads)?)
+        } else {
+            None
         };
 
-        let mut lid_model =
-            lid::Model::from_file(&paths.lid).map_err(|e| format!("tinylid load failed: {e}"))?;
-        let vad_bytes =
-            std::fs::read(&paths.vad).map_err(|e| format!("vad read failed: {e}"))?;
-        lid_model
-            .set_vad(&vad_bytes)
-            .map_err(|e| format!("tinylid VAD failed: {e}"))?;
-        lid_model.set_threads(threads);
+        let lid = if paths.lid.is_file() {
+            let mut lid_model =
+                lid::Model::from_file(&paths.lid).map_err(|e| format!("tinylid load failed: {e}"))?;
+            let vad_bytes =
+                std::fs::read(&paths.vad).map_err(|e| format!("vad read failed: {e}"))?;
+            lid_model
+                .set_vad(&vad_bytes)
+                .map_err(|e| format!("tinylid VAD failed: {e}"))?;
+            lid_model.set_threads(threads);
+            Some(lid_model)
+        } else {
+            None
+        };
 
         Ok(Self {
             models_dir: models_dir.to_path_buf(),
             low_ram_mode,
             en,
             hi,
-            lid: Some(lid_model),
+            lid,
         })
     }
 
@@ -190,6 +195,12 @@ impl LoadedModels {
                     self.hi = None;
                 }
                 if self.en.is_none() {
+                    if !paths.en_asr.is_file() {
+                        return Err(
+                            "English model (en-ru-uk.tzf) is missing — download it in Languages."
+                                .to_owned(),
+                        );
+                    }
                     self.en = Some(load_asr_pack(&paths.en_asr, &paths, threads)?);
                 }
             }
@@ -198,15 +209,24 @@ impl LoadedModels {
                     self.en = None;
                 }
                 if self.hi.is_none() {
+                    if !paths.hi_asr.is_file() {
+                        return Err(
+                            "Hindi/Hinglish model (hi-mr-ur.tzf) is missing — download it in Languages."
+                                .to_owned(),
+                        );
+                    }
                     self.hi = Some(load_asr_pack(&paths.hi_asr, &paths, threads)?);
                 }
             }
             LanguageMode::Auto => {
-                if self.hi.is_none() {
+                if self.hi.is_none() && paths.hi_asr.is_file() {
                     self.hi = Some(load_asr_pack(&paths.hi_asr, &paths, threads)?);
                 }
-                if self.en.is_none() {
+                if self.en.is_none() && paths.en_asr.is_file() {
                     self.en = Some(load_asr_pack(&paths.en_asr, &paths, threads)?);
+                }
+                if self.hi.is_none() && self.en.is_none() {
+                    return Err("No downloaded language packs found on disk.".to_owned());
                 }
             }
         }
@@ -232,7 +252,7 @@ fn inference_threads() -> usize {
 
 #[derive(Clone, Debug)]
 struct SessionRequest {
-    session_id: u64,
+    session_id: SessionId,
     language: LanguageMode,
     hinglish_script: HinglishScript,
     auto_lid: bool,
@@ -315,7 +335,7 @@ fn load_models_with_events(
     low_ram_mode: bool,
     emit: &(dyn Fn(AsrWorkerEvent) + Send),
 ) -> Option<LoadedModels> {
-    if !all_unpacked_present(models_dir) {
+    if !core_and_any_pack_present(models_dir) {
         let missing_files = missing_artifacts(models_dir)
             .into_iter()
             .map(|a| a.unpacked_filename)
@@ -363,23 +383,28 @@ fn run_session_orchestrated(
         return SessionLoopExit::Idle;
     }
 
-    let initial_lang_code = match req.language {
-        LanguageMode::English => "en",
-        LanguageMode::Hindi => "hi-Deva",
-        // Auto & Hinglish start live streaming on `hi` (Devanagari Hindi + inline Latin English).
-        LanguageMode::Hinglish | LanguageMode::Auto => "hi",
+    let (initial_lang_code, initial_models) = match req.language {
+        LanguageMode::English => ("en", store.en.as_ref()),
+        LanguageMode::Hindi => ("hi-Deva", store.hi.as_ref()),
+        LanguageMode::Hinglish => ("hi", store.hi.as_ref()),
+        // Auto defaults live stream to `hi` when available, else falls back to English-only pack.
+        LanguageMode::Auto => match store.hi.as_ref() {
+            Some(hi) => ("hi", Some(hi)),
+            None => ("en", store.en.as_ref()),
+        },
     };
-
-    let initial_models = match req.language {
-        LanguageMode::English => store.en.as_ref().expect("en loaded"),
-        LanguageMode::Hindi | LanguageMode::Hinglish | LanguageMode::Auto => {
-            store.hi.as_ref().expect("hi loaded")
-        }
+    let Some(initial_models) = initial_models else {
+        emit(AsrWorkerEvent::Failed {
+            session_id: req.session_id,
+            message: "Requested speech model pack is not installed yet".to_owned(),
+        });
+        return SessionLoopExit::Idle;
     };
 
     let allow_early_lid = matches!(req.language, LanguageMode::Auto | LanguageMode::Hinglish)
         && req.auto_lid
         && store.en.is_some()
+        && store.hi.is_some()
         && store.lid.is_some();
 
     let mut audio_buf: Vec<f32> = Vec::new();
@@ -518,7 +543,9 @@ fn run_single_model_session(
             } if session_id == req.session_id => {
                 if should_buffer_audio && audio_buf.len() < MAX_AUTO_AUDIO_SAMPLES {
                     let take = (MAX_AUTO_AUDIO_SAMPLES - audio_buf.len()).min(samples_16k.len());
-                    audio_buf.extend_from_slice(&samples_16k[..take]);
+                    if let Some(head) = samples_16k.get(..take) {
+                        audio_buf.extend_from_slice(head);
+                    }
                 }
 
                 // Wait until Silero VAD detects real speech (never evaluate leading silence).
@@ -630,7 +657,7 @@ fn finalize_utterance(
         formatted_text,
         detected_lang_code: active_lang_code.to_owned(),
         resolved_language,
-        duration_ms: started_at.elapsed().as_millis() as u64,
+        duration_ms: elapsed_duration(started_at),
     }
 }
 
@@ -657,7 +684,9 @@ fn finalize_auto_utterance(
         let mut seen_hinglish = false;
 
         for (start, end) in segments {
-            let seg_pcm = &audio_buf[start..end];
+            let Some(seg_pcm) = audio_buf.get(start..end) else {
+                continue;
+            };
             let (raw_seg, formatted_seg, code, seg_mode) = decode_auto_segment(
                 en_models,
                 hi_models,
@@ -699,7 +728,7 @@ fn finalize_auto_utterance(
             formatted_text: formatted_parts.join(" "),
             detected_lang_code: detected_lang_code.to_owned(),
             resolved_language,
-            duration_ms: started_at.elapsed().as_millis() as u64,
+            duration_ms: elapsed_duration(started_at),
         };
     }
 
@@ -707,7 +736,7 @@ fn finalize_auto_utterance(
     // streaming pass whenever the chosen model already ran (0 ms extra latency).
     let seg_pcm = segments
         .first()
-        .map(|&(s, e)| &audio_buf[s..e])
+        .and_then(|&(s, e)| audio_buf.get(s..e))
         .unwrap_or(audio_buf);
     let voiced = lid_model.speech(seg_pcm);
     let voiced_slice = voiced.as_deref().unwrap_or(seg_pcm);
@@ -747,8 +776,12 @@ fn finalize_auto_utterance(
         formatted_text,
         detected_lang_code: final_code.to_owned(),
         resolved_language,
-        duration_ms: started_at.elapsed().as_millis() as u64,
+        duration_ms: elapsed_duration(started_at),
     }
+}
+
+fn elapsed_duration(started_at: Instant) -> DurationMs {
+    DurationMs::new(u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX))
 }
 
 fn decode_auto_segment<'a>(
@@ -990,6 +1023,7 @@ mod tests {
 
     #[test]
     fn worker_loads_downloaded_selective_models_and_runs_auto_and_explicit_sessions() {
+        use crate::catalog::all_unpacked_present;
         let models_dir = AppPaths::resolve_default().models_dir;
         if !all_unpacked_present(&models_dir) {
             return;
@@ -1022,12 +1056,13 @@ mod tests {
         assert!(ready, "expected selective models to reach Ready state");
 
         // Run a silent 0.6s session across Auto, English, Hindi, and Hinglish.
-        for (sid, lang) in [
+        for (raw_sid, lang) in [
             (1, LanguageMode::Auto),
             (2, LanguageMode::English),
             (3, LanguageMode::Hindi),
             (4, LanguageMode::Hinglish),
         ] {
+            let sid = SessionId::new(raw_sid);
             engine.send(AsrCommand::StartSession {
                 session_id: sid,
                 language: lang,

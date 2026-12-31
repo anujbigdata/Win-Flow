@@ -4,6 +4,16 @@
 //! - Unicode clipboard-paste / `SendInput` text injection
 //! - Windows sign-in startup registration
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )
+)]
+
 #[cfg(target_os = "windows")]
 pub mod autostart;
 #[cfg(target_os = "windows")]

@@ -20,6 +20,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     if ($Local) {
@@ -82,15 +83,24 @@ function Expand-GzipAtomic {
         [string]$SourceGz,
         [string]$DestinationPath
     )
-    $tmpOut = "$DestinationPath.tmp"
+    [int64]$maxBytes = 128MB
+    $tmpOut = "$DestinationPath.$PID.tmp"
     Remove-Item -Force -ErrorAction SilentlyContinue $tmpOut
     $inStream = [System.IO.File]::OpenRead($SourceGz)
     try {
         $gzStream = New-Object System.IO.Compression.GzipStream($inStream, [System.IO.Compression.CompressionMode]::Decompress)
         try {
-            $outStream = [System.IO.File]::Create($tmpOut)
+            $outStream = [System.IO.File]::Open($tmpOut, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
             try {
-                $gzStream.CopyTo($outStream)
+                $buf = New-Object byte[] 65536
+                [int64]$total = 0
+                while (($read = $gzStream.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $total += $read
+                    if ($total -gt $maxBytes) {
+                        throw "Gzip bomb safety limit exceeded ($maxBytes B) for $SourceGz"
+                    }
+                    $outStream.Write($buf, 0, $read)
+                }
             } finally {
                 $outStream.Dispose()
             }

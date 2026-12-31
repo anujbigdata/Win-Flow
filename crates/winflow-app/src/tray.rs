@@ -43,9 +43,12 @@ pub(crate) fn tray_icon(listening: bool) -> TrayIcon {
                 capsule.max(stem)
             };
 
-            let alpha = (ring.max(inner) * 255.0).round() as u8;
+            #[allow(clippy::cast_possible_truncation)]
+            let alpha = (ring.max(inner) * 255.0).clamp(0.0, 255.0).round() as u8;
             let idx = ((y * SIZE + x) * 4) as usize;
-            pixels[idx..idx + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
+            if let Some(px) = pixels.get_mut(idx..idx + 4) {
+                px.copy_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
+            }
         }
     }
 

@@ -1,36 +1,57 @@
 //! Background runtime orchestrator bridging Win32 hooks, WASAPI audio capture,
 //! TinyASR inference, persistent JSON stores, the Rune dashboard, HUD overlay, and tray.
 
-use std::fs::{self, File};
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::{AppHandle, Live, LiveText, OverlayHandle, ScreenEdge, Tray};
 use winflow_asr::catalog::{
-    ModelArtifact, REQUIRED_ARTIFACTS, all_unpacked_present, gunzip_file, missing_artifacts,
-    sha256_hex,
+    REQUIRED_ARTIFACTS, artifacts_for_languages, core_and_any_pack_present, missing_artifacts,
 };
 use winflow_asr::{AsrCommand, AsrEngine, AsrWorkerEvent, ModelsLoadState};
 use winflow_audio::{AudioDeviceInfo, AudioMeter, BAND_COUNT, CaptureSession, list_capture_devices};
 use winflow_core::{
-    AppPaths, AppSettings, DictationMachine, DictionaryStore, FocusTarget, HistoryStore,
-    HudPosition, HudPresentation, InjectionMethod, LanguageMode, MachineEffect, MachineInput,
-    load_json_or_default, save_json_pretty,
+    AppPaths, AppSettings, DictEntryId, DictationMachine, DictionaryStore, FocusTarget,
+    HistoryStore, HudPosition, HudPresentation, InjectionMethod, LanguageMode, MachineEffect,
+    MachineInput, SessionId, SnippetId, ToastKind, TranscriptId, UnixMs, load_json_or_default,
+    save_json_pretty,
 };
 
 #[cfg(target_os = "windows")]
 use winflow_win32::caps_hook::{CapsHook, HookEvent};
+#[cfg(target_os = "windows")]
+use winflow_win32::focus::TargetWindowToken;
+#[cfg(target_os = "windows")]
+use winflow_win32::inject::DeliveryStatus;
 
+use crate::downloader::{ModelDownloadPhase, run_selective_download_worker};
 use crate::gpu::{GpuDeviceSummary, apply_gpu_preference, collect_hardware_gpus};
 use crate::tray::{tray_icon, tray_menu, tray_tooltip};
 use crate::ui::dashboard::DashboardState;
 use crate::ui::hud::HudState;
 use crate::updater::{UpdateUiState, UpdaterHost, open_release_url_in_browser};
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wait_unpoisoned<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    cv.wait(guard).unwrap_or_else(|e| e.into_inner())
+}
+
+fn wait_timeout_unpoisoned<'a, T>(
+    cv: &Condvar,
+    guard: MutexGuard<'a, T>,
+    dur: Duration,
+) -> MutexGuard<'a, T> {
+    cv.wait_timeout(guard, dur)
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+}
 
 /// Integrity snapshot for one selective model artifact on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +76,13 @@ pub(crate) struct UiSnapshot {
     pub model_statuses: Vec<ModelFileStatus>,
     pub downloading_models: bool,
     pub download_status: Option<String>,
+    pub download_error: Option<String>,
+    pub download_bytes_done: u64,
+    pub download_bytes_total: u64,
+    pub download_speed_bps: u64,
+    pub download_file_phases: Vec<(&'static str, ModelDownloadPhase)>,
     pub mic_test_active: bool,
+    pub caps_test_detected: bool,
     pub caps_hook_error: Option<String>,
     pub is_listening: bool,
     pub last_error: Option<String>,
@@ -64,7 +91,7 @@ pub(crate) struct UiSnapshot {
 
 impl UiSnapshot {
     pub(crate) fn for_headless(settings: AppSettings) -> Self {
-        let model_statuses = REQUIRED_ARTIFACTS
+        let model_statuses: Vec<ModelFileStatus> = REQUIRED_ARTIFACTS
             .iter()
             .map(|a| ModelFileStatus {
                 id: a.id,
@@ -73,6 +100,10 @@ impl UiSnapshot {
                 present: true,
                 size_bytes: a.compressed_bytes,
             })
+            .collect();
+        let file_phases = REQUIRED_ARTIFACTS
+            .iter()
+            .map(|a| (a.id, ModelDownloadPhase::Installed))
             .collect();
         Self {
             models_dir: AppPaths::resolve_default()
@@ -90,7 +121,13 @@ impl UiSnapshot {
             model_statuses,
             downloading_models: false,
             download_status: None,
+            download_error: None,
+            download_bytes_done: 0,
+            download_bytes_total: 0,
+            download_speed_bps: 0,
+            download_file_phases: file_phases,
             mic_test_active: false,
+            caps_test_detected: false,
             caps_hook_error: None,
             is_listening: false,
             last_error: None,
@@ -106,18 +143,24 @@ pub(crate) enum AppCommand {
     SetLanguage(LanguageMode),
     CycleLanguage,
     ToggleDictationFromUi,
+    CancelDictation,
+    StopDictation,
     UpdateSettings(AppSettings),
     AddDictionaryEntry { spoken: String, replacement: String },
-    ToggleDictionaryEntry(u64),
-    RemoveDictionaryEntry(u64),
+    ToggleDictionaryEntry(DictEntryId),
+    RemoveDictionaryEntry(DictEntryId),
     AddSnippet { trigger: String, expansion: String },
-    ToggleSnippet(u64),
-    RemoveSnippet(u64),
-    DeleteHistoryEntry(u64),
+    ToggleSnippet(SnippetId),
+    RemoveSnippet(SnippetId),
+    DeleteHistoryEntry(TranscriptId),
     ClearHistory,
     ToggleMicTest,
     RefreshDevices,
     DownloadMissingModels,
+    DownloadSelectedModels { english: bool, hindi: bool, hinglish: bool },
+    CancelModelDownload,
+    CompleteOnboarding { language: LanguageMode },
+    SimulateCapsTest,
     CheckForUpdates,
     InstallUpdate,
     OpenReleaseUrl(String),
@@ -133,6 +176,7 @@ pub(crate) struct AppBridge {
     mic_test_level: Arc<Live<f32>>,
     hud_caption: Arc<LiveText>,
     update_progress: Arc<Live<f32>>,
+    model_dl_progress: Arc<Live<f32>>,
 }
 
 impl AppBridge {
@@ -144,6 +188,7 @@ impl AppBridge {
             mic_test_level: Arc::new(Live::new(0.0)),
             hud_caption: Arc::new(LiveText::new("")),
             update_progress: Arc::new(Live::new(0.0)),
+            model_dl_progress: Arc::new(Live::new(0.0)),
         };
         (bridge, cmd_rx)
     }
@@ -155,6 +200,7 @@ impl AppBridge {
             mic_test_level: Arc::new(Live::new(0.0)),
             hud_caption: Arc::new(LiveText::new("")),
             update_progress: Arc::new(Live::new(0.0)),
+            model_dl_progress: Arc::new(Live::new(0.0)),
         }
     }
 
@@ -179,6 +225,10 @@ impl AppBridge {
     pub(crate) fn update_progress(&self) -> Arc<Live<f32>> {
         Arc::clone(&self.update_progress)
     }
+
+    pub(crate) fn model_dl_progress(&self) -> Arc<Live<f32>> {
+        Arc::clone(&self.model_dl_progress)
+    }
 }
 
 /// Preloads initial persisted state fast on disk before creating the main app window.
@@ -189,9 +239,11 @@ pub(crate) fn load_initial_snapshot() -> UiSnapshot {
     if settings.upgrade_legacy() {
         let _ = save_json_pretty(&paths.config_file, &settings);
     }
-    let history: HistoryStore = load_json_or_default(&paths.history_file).unwrap_or_default();
-    let dictionary: DictionaryStore =
+    let mut history: HistoryStore = load_json_or_default(&paths.history_file).unwrap_or_default();
+    history.enforce_cap(settings.max_history_entries);
+    let mut dictionary: DictionaryStore =
         load_json_or_default(&paths.dictionary_file).unwrap_or_default();
+    dictionary.sanitize();
     let devices = list_capture_devices();
     let detected_gpus = collect_hardware_gpus();
     let model_statuses = collect_model_statuses(&paths.models_dir);
@@ -199,13 +251,26 @@ pub(crate) fn load_initial_snapshot() -> UiSnapshot {
         .into_iter()
         .map(|a| a.unpacked_filename)
         .collect();
-    let models_state = if missing.is_empty() {
+    let models_state = if core_and_any_pack_present(&paths.models_dir) {
         ModelsLoadState::Loading
     } else {
         ModelsLoadState::Missing {
             missing_files: missing,
         }
     };
+    let file_phases = model_statuses
+        .iter()
+        .map(|m| {
+            (
+                m.id,
+                if m.present {
+                    ModelDownloadPhase::Installed
+                } else {
+                    ModelDownloadPhase::Pending
+                },
+            )
+        })
+        .collect();
 
     let update = UpdateUiState::initial(
         settings.auto_check_updates,
@@ -223,7 +288,13 @@ pub(crate) fn load_initial_snapshot() -> UiSnapshot {
         model_statuses,
         downloading_models: false,
         download_status: None,
+        download_error: None,
+        download_bytes_done: 0,
+        download_bytes_total: 0,
+        download_speed_bps: 0,
+        download_file_phases: file_phases,
         mic_test_active: false,
+        caps_test_detected: false,
         caps_hook_error: None,
         is_listening: false,
         last_error: None,
@@ -231,24 +302,32 @@ pub(crate) fn load_initial_snapshot() -> UiSnapshot {
     }
 }
 
-enum OrchestratorEvent {
+pub(crate) enum OrchestratorEvent {
     Command(AppCommand),
     #[cfg(target_os = "windows")]
     Hook(HookEvent),
     Asr(AsrWorkerEvent),
     FocusReady(FocusTarget),
+    DeliveryFallback(String),
     DeliveryFailed(String),
     TimerWake,
     UpdaterWake,
     UpdaterProgressTick,
     DownloadProgress {
         status: String,
+        bytes_done: u64,
+        total_bytes: u64,
+        speed_bps: u64,
         model_statuses: Vec<ModelFileStatus>,
+        file_phases: Vec<(&'static str, ModelDownloadPhase)>,
     },
     DownloadFinished {
         ok: bool,
+        cancelled: bool,
+        error: Option<String>,
         message: String,
         model_statuses: Vec<ModelFileStatus>,
+        file_phases: Vec<(&'static str, ModelDownloadPhase)>,
     },
 }
 
@@ -287,10 +366,10 @@ impl TimerWakeup {
             .name("winflow-timer".to_owned())
             .spawn(move || {
                 let (lock, cv) = &*shared;
-                let mut guard = lock.lock().expect("timer mutex");
+                let mut guard = lock_unpoisoned(lock);
                 while !guard.shutdown {
                     let Some(due_ms) = guard.deadline_ms else {
-                        guard = cv.wait(guard).expect("timer wait");
+                        guard = wait_unpoisoned(cv, guard);
                         continue;
                     };
                     let now_ms = elapsed_ms(epoch);
@@ -298,11 +377,10 @@ impl TimerWakeup {
                         guard.deadline_ms = None;
                         drop(guard);
                         let _ = orch_tx.send(OrchestratorEvent::TimerWake);
-                        guard = lock.lock().expect("timer mutex");
+                        guard = lock_unpoisoned(lock);
                     } else {
                         let wait = Duration::from_millis(due_ms - now_ms);
-                        let (next_guard, _) = cv.wait_timeout(guard, wait).expect("timer wait_timeout");
-                        guard = next_guard;
+                        guard = wait_timeout_unpoisoned(cv, guard, wait);
                     }
                 }
             })
@@ -312,14 +390,14 @@ impl TimerWakeup {
 
     fn schedule(&self, due_ms: u64) {
         let (lock, cv) = &*self.state;
-        let mut guard = lock.lock().expect("timer mutex");
+        let mut guard = lock_unpoisoned(lock);
         guard.deadline_ms = Some(due_ms);
         cv.notify_one();
     }
 
     fn shutdown(&mut self) {
         let (lock, cv) = &*self.state;
-        let mut guard = lock.lock().expect("timer mutex");
+        let mut guard = lock_unpoisoned(lock);
         guard.shutdown = true;
         cv.notify_all();
         drop(guard);
@@ -361,10 +439,10 @@ impl MeterPump {
             .name("winflow-meter-pump".to_owned())
             .spawn(move || {
                 let (lock, cv) = &*state;
-                let mut guard = lock.lock().expect("meter mutex");
+                let mut guard = lock_unpoisoned(lock);
                 while !guard.shutdown {
                     if !guard.active_dictation && !guard.active_test {
-                        guard = cv.wait(guard).expect("meter wait");
+                        guard = wait_unpoisoned(cv, guard);
                         continue;
                     }
                     let snap = guard.meter.snapshot();
@@ -384,7 +462,7 @@ impl MeterPump {
                     }
 
                     thread::sleep(Duration::from_millis(16));
-                    guard = lock.lock().expect("meter mutex");
+                    guard = lock_unpoisoned(lock);
                 }
             })
             .ok();
@@ -393,7 +471,7 @@ impl MeterPump {
 
     fn set_dictation_active(&self, active: bool) {
         let (lock, cv) = &*self.shared;
-        let mut guard = lock.lock().expect("meter mutex");
+        let mut guard = lock_unpoisoned(lock);
         guard.active_dictation = active;
         if !active && !guard.active_test {
             guard.meter.reset();
@@ -403,7 +481,7 @@ impl MeterPump {
 
     fn set_test_active(&self, active: bool) {
         let (lock, cv) = &*self.shared;
-        let mut guard = lock.lock().expect("meter mutex");
+        let mut guard = lock_unpoisoned(lock);
         guard.active_test = active;
         if !active && !guard.active_dictation {
             guard.meter.reset();
@@ -413,7 +491,7 @@ impl MeterPump {
 
     fn shutdown(&mut self) {
         let (lock, cv) = &*self.shared;
-        let mut guard = lock.lock().expect("meter mutex");
+        let mut guard = lock_unpoisoned(lock);
         guard.shutdown = true;
         cv.notify_all();
         drop(guard);
@@ -447,16 +525,16 @@ impl UpdateProgressTicker {
             .name("winflow-update-prog".to_owned())
             .spawn(move || {
                 let (lock, cv) = &*shared;
-                let mut guard = lock.lock().expect("update progress mutex");
+                let mut guard = lock_unpoisoned(lock);
                 while !guard.shutdown {
                     if !guard.active {
-                        guard = cv.wait(guard).expect("update progress wait");
+                        guard = wait_unpoisoned(cv, guard);
                         continue;
                     }
                     drop(guard);
                     let _ = orch_tx.send(OrchestratorEvent::UpdaterProgressTick);
                     thread::sleep(Duration::from_millis(120));
-                    guard = lock.lock().expect("update progress mutex");
+                    guard = lock_unpoisoned(lock);
                 }
             })
             .ok();
@@ -465,7 +543,7 @@ impl UpdateProgressTicker {
 
     fn set_active(&self, active: bool) {
         let (lock, cv) = &*self.state;
-        let mut guard = lock.lock().expect("update progress mutex");
+        let mut guard = lock_unpoisoned(lock);
         if guard.active != active {
             guard.active = active;
             cv.notify_one();
@@ -474,7 +552,7 @@ impl UpdateProgressTicker {
 
     fn shutdown(&mut self) {
         let (lock, cv) = &*self.state;
-        let mut guard = lock.lock().expect("update progress mutex");
+        let mut guard = lock_unpoisoned(lock);
         guard.shutdown = true;
         guard.active = false;
         cv.notify_all();
@@ -493,7 +571,7 @@ pub(crate) fn start_orchestrator(
     app_handle: AppHandle<DashboardState>,
     hud_handle: OverlayHandle<HudState>,
     tray_slot: Arc<Mutex<Option<Tray>>>,
-) -> thread::JoinHandle<()> {
+) -> Option<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("winflow-orchestrator".to_owned())
         .spawn(move || {
@@ -506,7 +584,7 @@ pub(crate) fn start_orchestrator(
                 tray_slot,
             );
         })
-        .expect("spawn winflow orchestrator")
+        .ok()
 }
 
 fn run_orchestrator(
@@ -615,6 +693,7 @@ fn run_orchestrator(
 
     let mut machine = DictationMachine::new(snap.settings.clone());
     let mut prev_hud_visible = false;
+    let mut download_cancel: Option<Arc<AtomicBool>> = None;
 
     push_ui_snapshot(&app_handle, &snap);
     apply_hud_edge(&hud_handle, snap.settings.hud_position);
@@ -671,6 +750,18 @@ fn run_orchestrator(
                         );
                     }
                 }
+                AppCommand::CancelDictation => {
+                    let now_ms = elapsed_ms(epoch);
+                    effects.extend(machine.step(MachineInput::CancelKey { now_ms }, &snap.dictionary));
+                }
+                AppCommand::StopDictation => {
+                    let now_ms = elapsed_ms(epoch);
+                    if machine.is_listening() {
+                        effects.extend(
+                            machine.step(MachineInput::StopFromUi { now_ms }, &snap.dictionary),
+                        );
+                    }
+                }
                 AppCommand::UpdateSettings(mut next) => {
                     let prev_autostart = snap.settings.launch_at_login;
                     let prev_low_ram = snap.settings.low_ram_mode;
@@ -678,9 +769,7 @@ fn run_orchestrator(
                     let prev_gpu_pref = snap.settings.gpu_preference;
                     let prev_auto_check = snap.settings.auto_check_updates;
 
-                    next.hold_threshold_ms = next.hold_threshold_ms.clamp(120, 1200);
-                    next.toast_duration_ms = next.toast_duration_ms.clamp(800, 6000);
-                    next.max_history_entries = next.max_history_entries.clamp(20, 5000);
+                    next.sanitize();
 
                     if next.launch_at_login != prev_autostart {
                         let _ = win32_tx.send(Win32Job::SetAutostart(next.launch_at_login));
@@ -801,15 +890,101 @@ fn run_orchestrator(
                 }
                 AppCommand::DownloadMissingModels => {
                     if !snap.downloading_models {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        download_cancel = Some(Arc::clone(&cancel));
                         snap.downloading_models = true;
+                        snap.download_error = None;
+                        snap.download_bytes_done = 0;
+                        snap.download_bytes_total = REQUIRED_ARTIFACTS.iter().map(|a| a.compressed_bytes).sum();
+                        snap.download_speed_bps = 0;
                         snap.download_status = Some("Checking selective TinyASR artifacts...".to_owned());
+                        bridge.model_dl_progress().set(0.0);
                         snapshot_dirty = true;
                         let models_dir = paths.models_dir.clone();
                         let tx = orch_tx.clone();
+                        let live_prog = bridge.model_dl_progress();
+                        let selected = REQUIRED_ARTIFACTS.iter().collect();
                         let _ = thread::Builder::new()
                             .name("winflow-model-dl".to_owned())
-                            .spawn(move || download_missing_models_worker(&models_dir, tx));
+                            .spawn(move || {
+                                run_selective_download_worker(
+                                    &models_dir,
+                                    selected,
+                                    cancel,
+                                    live_prog,
+                                    tx,
+                                )
+                            });
                     }
+                }
+                AppCommand::DownloadSelectedModels {
+                    english,
+                    hindi,
+                    hinglish,
+                } => {
+                    if !snap.downloading_models {
+                        let selected = artifacts_for_languages(english, hindi, hinglish);
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        download_cancel = Some(Arc::clone(&cancel));
+                        snap.downloading_models = true;
+                        snap.download_error = None;
+                        snap.download_bytes_done = 0;
+                        snap.download_bytes_total = selected
+                            .iter()
+                            .filter(|a| {
+                                !paths
+                                    .models_dir
+                                    .join(a.unpacked_filename)
+                                    .metadata()
+                                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+                            })
+                            .map(|a| a.compressed_bytes)
+                            .sum();
+                        snap.download_speed_bps = 0;
+                        snap.download_status = Some("Starting streaming download...".to_owned());
+                        bridge.model_dl_progress().set(0.0);
+                        snapshot_dirty = true;
+                        let models_dir = paths.models_dir.clone();
+                        let tx = orch_tx.clone();
+                        let live_prog = bridge.model_dl_progress();
+                        let _ = thread::Builder::new()
+                            .name("winflow-model-dl".to_owned())
+                            .spawn(move || {
+                                run_selective_download_worker(
+                                    &models_dir,
+                                    selected,
+                                    cancel,
+                                    live_prog,
+                                    tx,
+                                )
+                            });
+                    }
+                }
+                AppCommand::CancelModelDownload => {
+                    if let Some(flag) = download_cancel.take() {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
+                AppCommand::CompleteOnboarding { language } => {
+                    if let Some(cap) = mic_test_capture.take() {
+                        cap.stop();
+                        meter_pump.set_test_active(false);
+                        bridge.mic_test_level().set(0.0);
+                        snap.mic_test_active = false;
+                    }
+                    snap.settings.onboarding_completed = true;
+                    snap.settings.language = language;
+                    snap.settings.sanitize();
+                    let _ = save_json_pretty(&paths.config_file, &snap.settings);
+                    effects.extend(
+                        machine.step(MachineInput::UpdateSettings(snap.settings.clone()), &snap.dictionary),
+                    );
+                    sync_tray(&tray_slot, snap.settings.language, machine.is_listening());
+                    snapshot_dirty = true;
+                }
+                AppCommand::SimulateCapsTest => {
+                    snap.caps_test_detected = true;
+                    snapshot_dirty = true;
                 }
                 AppCommand::CheckForUpdates => {
                     if updater.check_now() {
@@ -844,6 +1019,16 @@ fn run_orchestrator(
                 let now_ms = elapsed_ms(epoch);
                 match hook_ev {
                     HookEvent::CapsDown { .. } => {
+                        if !snap.settings.onboarding_completed {
+                            snap.caps_test_detected = true;
+                            snapshot_dirty = true;
+                            // Wait during onboarding if models are missing so pressing CapsLock tests
+                            // the hook cleanly without flashing a dictation error toast.
+                            if !core_and_any_pack_present(&paths.models_dir) {
+                                push_ui_snapshot(&app_handle, &snap);
+                                continue;
+                            }
+                        }
                         if let Some(cap) = mic_test_capture.take() {
                             cap.stop();
                             meter_pump.set_test_active(false);
@@ -874,7 +1059,7 @@ fn run_orchestrator(
                     snapshot_dirty = true;
                 }
                 AsrWorkerEvent::Partial { session_id, text } => {
-                    if session_id == active_asr_session_id.load(Ordering::Acquire) {
+                    if session_id.get() == active_asr_session_id.load(Ordering::Acquire) {
                         effects.extend(
                             machine.step(MachineInput::AsrPartial { text }, &snap.dictionary),
                         );
@@ -888,7 +1073,7 @@ fn run_orchestrator(
                     resolved_language,
                     duration_ms,
                 } => {
-                    if session_id == active_asr_session_id.load(Ordering::Acquire) {
+                    if session_id.get() == active_asr_session_id.load(Ordering::Acquire) {
                         active_asr_session_id.store(0, Ordering::Release);
                         let now_ms = elapsed_ms(epoch);
                         let final_raw = if formatted_text.is_empty() {
@@ -902,7 +1087,7 @@ fn run_orchestrator(
                                 detected_lang_code,
                                 resolved_language,
                                 duration_ms,
-                                created_at_unix_ms: unix_now_ms(),
+                                created_at_unix_ms: UnixMs::new(unix_now_ms()),
                                 now_ms,
                             },
                             &snap.dictionary,
@@ -913,8 +1098,8 @@ fn run_orchestrator(
                     session_id,
                     message,
                 } => {
-                    if session_id == 0
-                        || session_id == active_asr_session_id.load(Ordering::Acquire)
+                    if session_id.is_zero()
+                        || session_id.get() == active_asr_session_id.load(Ordering::Acquire)
                     {
                         active_asr_session_id.store(0, Ordering::Release);
                         snap.last_error = Some(message.clone());
@@ -932,6 +1117,18 @@ fn run_orchestrator(
 
             OrchestratorEvent::FocusReady(target) => {
                 effects.extend(machine.step(MachineInput::FocusProbeReady(target), &snap.dictionary));
+            }
+
+            OrchestratorEvent::DeliveryFallback(reason) => {
+                if !machine.is_busy() {
+                    let pres = HudPresentation::Toast {
+                        kind: ToastKind::CopiedToClipboard,
+                        title: "Copied to clipboard".to_owned(),
+                        detail: reason,
+                    };
+                    prev_hud_visible = update_hud(&hud_handle, &bridge, pres, prev_hud_visible);
+                    timer.schedule(elapsed_ms(epoch).saturating_add(snap.settings.toast_duration_ms));
+                }
             }
 
             OrchestratorEvent::DeliveryFailed(err) => {
@@ -961,26 +1158,44 @@ fn run_orchestrator(
 
             OrchestratorEvent::DownloadProgress {
                 status,
+                bytes_done,
+                total_bytes,
+                speed_bps,
                 model_statuses,
+                file_phases,
             } => {
                 snap.download_status = Some(status);
+                snap.download_bytes_done = bytes_done;
+                snap.download_bytes_total = total_bytes;
+                snap.download_speed_bps = speed_bps;
                 snap.model_statuses = model_statuses;
+                snap.download_file_phases = file_phases;
                 snapshot_dirty = true;
             }
 
             OrchestratorEvent::DownloadFinished {
                 ok,
+                cancelled,
+                error,
                 message,
                 model_statuses,
+                file_phases,
             } => {
+                download_cancel = None;
                 snap.downloading_models = false;
+                snap.download_speed_bps = 0;
+                snap.download_error = if cancelled { None } else { error };
                 snap.download_status = Some(message);
                 snap.model_statuses = model_statuses;
-                if ok && let Some(engine) = &asr {
-                    engine.send(AsrCommand::EnsureModels {
-                        models_dir: paths.models_dir.clone(),
-                        low_ram_mode: snap.settings.low_ram_mode,
-                    });
+                snap.download_file_phases = file_phases;
+                if ok {
+                    snap.download_bytes_done = snap.download_bytes_total;
+                    if let Some(engine) = &asr {
+                        engine.send(AsrCommand::EnsureModels {
+                            models_dir: paths.models_dir.clone(),
+                            low_ram_mode: snap.settings.low_ram_mode,
+                        });
+                    }
                 }
                 snapshot_dirty = true;
             }
@@ -1000,7 +1215,7 @@ fn run_orchestrator(
                 next_session_id = next_session_id.saturating_add(1);
                 if let Some(engine) = &asr {
                     engine.send(AsrCommand::StartSession {
-                        session_id,
+                        session_id: SessionId::new(session_id),
                         language: *language,
                         hinglish_script: *hinglish_script,
                         auto_lid: *auto_lid,
@@ -1085,7 +1300,9 @@ fn run_orchestrator(
                     if sid != 0
                         && let Some(engine) = &asr
                     {
-                        engine.send(AsrCommand::FinishSession { session_id: sid });
+                        engine.send(AsrCommand::FinishSession {
+                            session_id: SessionId::new(sid),
+                        });
                     }
                 }
                 MachineEffect::CancelAsrSession => {
@@ -1093,7 +1310,9 @@ fn run_orchestrator(
                     if sid != 0
                         && let Some(engine) = &asr
                     {
-                        engine.send(AsrCommand::CancelSession { session_id: sid });
+                        engine.send(AsrCommand::CancelSession {
+                            session_id: SessionId::new(sid),
+                        });
                     }
                 }
                 MachineEffect::ProbeFocusTarget => {
@@ -1176,7 +1395,7 @@ fn run_orchestrator(
         }
 
         if updater.take_handoff_quit() {
-            drop(tray_slot.lock().expect("tray mutex").take());
+            drop(lock_unpoisoned(&tray_slot).take());
             app_handle.quit();
             break;
         }
@@ -1231,7 +1450,7 @@ fn spawn_audio_chunk_pump(
                 if sid != 0
                     && asr_cmd_tx
                         .send(AsrCommand::PushAudio {
-                            session_id: sid,
+                            session_id: SessionId::new(sid),
                             samples_16k,
                         })
                         .is_err()
@@ -1243,11 +1462,18 @@ fn spawn_audio_chunk_pump(
 }
 
 fn run_win32_worker(rx: Receiver<Win32Job>, orch_tx: Sender<OrchestratorEvent>) {
+    #[cfg(target_os = "windows")]
+    let mut last_probed_window: Option<TargetWindowToken> = None;
+
     while let Ok(job) = rx.recv() {
         match job {
             Win32Job::ProbeFocus => {
                 #[cfg(target_os = "windows")]
-                let target = winflow_win32::focus::probe_foreground_target();
+                let target = {
+                    let probed = winflow_win32::focus::probe_foreground_guarded();
+                    last_probed_window = probed.token;
+                    probed.target
+                };
                 #[cfg(not(target_os = "windows"))]
                 let target = FocusTarget::NonEditable {
                     reason: "Unsupported OS".to_owned(),
@@ -1260,8 +1486,19 @@ fn run_win32_worker(rx: Receiver<Win32Job>, orch_tx: Sender<OrchestratorEvent>) 
                 restore_clipboard,
             } => {
                 #[cfg(target_os = "windows")]
-                if let Err(err) = winflow_win32::inject::deliver_text(&text, method, restore_clipboard) {
-                    let _ = orch_tx.send(OrchestratorEvent::DeliveryFailed(err));
+                match winflow_win32::inject::deliver_text_verified(
+                    &text,
+                    method,
+                    restore_clipboard,
+                    last_probed_window.take(),
+                ) {
+                    Ok(DeliveryStatus::Injected) => {}
+                    Ok(DeliveryStatus::CopiedFallback { reason }) => {
+                        let _ = orch_tx.send(OrchestratorEvent::DeliveryFallback(reason));
+                    }
+                    Err(err) => {
+                        let _ = orch_tx.send(OrchestratorEvent::DeliveryFailed(err));
+                    }
                 }
                 #[cfg(not(target_os = "windows"))]
                 let _ = (text, method, restore_clipboard);
@@ -1286,101 +1523,7 @@ fn run_win32_worker(rx: Receiver<Win32Job>, orch_tx: Sender<OrchestratorEvent>) 
     }
 }
 
-fn download_missing_models_worker(models_dir: &Path, orch_tx: Sender<OrchestratorEvent>) {
-    if let Err(err) = fs::create_dir_all(models_dir) {
-        let _ = orch_tx.send(OrchestratorEvent::DownloadFinished {
-            ok: false,
-            message: format!("Could not create models folder: {err}"),
-            model_statuses: collect_model_statuses(models_dir),
-        });
-        return;
-    }
-
-    let missing = missing_artifacts(models_dir);
-    if missing.is_empty() && all_unpacked_present(models_dir) {
-        let _ = orch_tx.send(OrchestratorEvent::DownloadFinished {
-            ok: true,
-            message: "All 5 offline models are already installed and verified.".to_owned(),
-            model_statuses: collect_model_statuses(models_dir),
-        });
-        return;
-    }
-
-    let total = missing.len();
-    for (idx, artifact) in missing.into_iter().enumerate() {
-        let _ = orch_tx.send(OrchestratorEvent::DownloadProgress {
-            status: format!("Downloading {} ({}/{})...", artifact.gz_filename, idx + 1, total),
-            model_statuses: collect_model_statuses(models_dir),
-        });
-
-        if let Err(err) = download_and_unpack_artifact(models_dir, artifact) {
-            let _ = orch_tx.send(OrchestratorEvent::DownloadFinished {
-                ok: false,
-                message: format!("Failed on {}: {err}", artifact.gz_filename),
-                model_statuses: collect_model_statuses(models_dir),
-            });
-            return;
-        }
-    }
-
-    let _ = orch_tx.send(OrchestratorEvent::DownloadFinished {
-        ok: true,
-        message: "Downloaded and verified all selective offline models.".to_owned(),
-        model_statuses: collect_model_statuses(models_dir),
-    });
-}
-
-fn download_and_unpack_artifact(
-    models_dir: &Path,
-    artifact: &ModelArtifact,
-) -> Result<(), String> {
-    let gz_path = models_dir.join(format!("{}.downloading", artifact.gz_filename));
-    let dst_path = models_dir.join(artifact.unpacked_filename);
-
-    let output = Command::new("curl.exe")
-        .args([
-            "-fSL",
-            "--retry",
-            "2",
-            "--retry-delay",
-            "1",
-            "-o",
-            &gz_path.to_string_lossy(),
-            artifact.url,
-        ])
-        .output()
-        .map_err(|e| format!("could not run curl.exe: {e}"))?;
-
-    if !output.status.success() {
-        let _ = fs::remove_file(&gz_path);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("HTTP download error: {}", stderr.trim()));
-    }
-
-    let actual_size = fs::metadata(&gz_path)
-        .map(|m| m.len())
-        .map_err(|e| format!("metadata failed: {e}"))?;
-    if actual_size != artifact.compressed_bytes {
-        let _ = fs::remove_file(&gz_path);
-        return Err(format!(
-            "size mismatch (expected {}, got {})",
-            artifact.compressed_bytes, actual_size
-        ));
-    }
-
-    let file = File::open(&gz_path).map_err(|e| format!("open failed: {e}"))?;
-    let hash = sha256_hex(file).map_err(|e| format!("sha256 failed: {e}"))?;
-    if hash != artifact.gz_sha256 {
-        let _ = fs::remove_file(&gz_path);
-        return Err("SHA-256 verification failed".to_owned());
-    }
-
-    gunzip_file(&gz_path, &dst_path).map_err(|e| format!("gunzip failed: {e}"))?;
-    let _ = fs::remove_file(&gz_path);
-    Ok(())
-}
-
-fn collect_model_statuses(models_dir: &Path) -> Vec<ModelFileStatus> {
+pub(crate) fn collect_model_statuses(models_dir: &Path) -> Vec<ModelFileStatus> {
     REQUIRED_ARTIFACTS
         .iter()
         .map(|item| {
@@ -1436,9 +1579,8 @@ fn apply_hud_edge(hud_handle: &OverlayHandle<HudState>, pos: HudPosition) {
 }
 
 fn sync_tray(tray_slot: &Arc<Mutex<Option<Tray>>>, language: LanguageMode, listening: bool) {
-    if let Ok(guard) = tray_slot.lock()
-        && let Some(tray) = guard.as_ref()
-    {
+    let guard = lock_unpoisoned(tray_slot);
+    if let Some(tray) = guard.as_ref() {
         let _ = tray.set_icon(tray_icon(listening));
         tray.set_tooltip(tray_tooltip(language, listening));
         tray.set_menu(tray_menu(language, listening));
@@ -1453,12 +1595,12 @@ fn push_ui_snapshot(app_handle: &AppHandle<DashboardState>, snap: &UiSnapshot) {
 }
 
 fn elapsed_ms(epoch: Instant) -> u64 {
-    epoch.elapsed().as_millis() as u64
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }

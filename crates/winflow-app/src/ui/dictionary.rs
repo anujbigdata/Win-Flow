@@ -8,7 +8,7 @@ use rune_kit::{
 };
 
 use crate::bridge::AppCommand;
-use crate::theme::{ICON_TRASH, WinFlowPalette};
+use crate::theme::{ICON_ARROW_RIGHT, ICON_BOOK, ICON_SCISSORS, ICON_TRASH, WinFlowPalette};
 use crate::ui::dashboard::DashboardState;
 use crate::ui::widgets::{grouped_card, hairline, page_column, page_header, section_kicker};
 
@@ -87,9 +87,7 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
                                     .color(p.theme.text_secondary),
                             )
                             .child(
-                                text("→")
-                                    .font(TextStyle::new(12.0, 500.0).lh(16.0))
-                                    .color(p.theme.text_secondary),
+                                rune::icon(&ICON_ARROW_RIGHT, 12.0).color(p.theme.text_secondary),
                             )
                             .child(
                                 text(entry.replacement.clone())
@@ -252,24 +250,35 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
                 .child(
                     col()
                         .gap(space::S2)
-                        .child(section_header_row(p, "Personal Vocabulary", vocab_count))
+                        .child(section_header_row(p, &ICON_BOOK, "Personal Vocabulary", vocab_count))
                         .child(vocab_card),
                 )
                 .child(
                     col()
                         .gap(space::S2)
-                        .child(section_header_row(p, "Voice Snippets", snippet_count))
+                        .child(section_header_row(p, &ICON_SCISSORS, "Voice Snippets", snippet_count))
                         .child(snippets_card),
                 ),
         )
 }
 
-fn section_header_row(p: &WinFlowPalette, title: &str, count_label: String) -> El {
+fn section_header_row(
+    p: &WinFlowPalette,
+    glyph: &'static rune::Icon,
+    title: &str,
+    count_label: String,
+) -> El {
     row()
         .w_full()
         .center_y()
         .justify_between()
-        .child(section_kicker(p, title))
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(rune::icon(glyph, 13.0).color(p.accent))
+                .child(section_kicker(p, title)),
+        )
         .child(
             text(count_label)
                 .font(TextStyle::new(11.5, 400.0).lh(15.0))

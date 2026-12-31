@@ -3,8 +3,18 @@
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )
+)]
 
 mod bridge;
+mod downloader;
 mod gpu;
 mod theme;
 mod tray;
@@ -130,16 +140,22 @@ fn main() {
     }
 
     let headless = is_headless_invocation();
-    let background = !headless && std::env::args().any(|a| a == "--background");
+    let background_flag = !headless && std::env::args().any(|a| a == "--background");
 
-    let (bridge, cmd_rx_opt, initial_snap) = if headless {
-        let settings = AppSettings::default();
+    let (bridge, cmd_rx_opt, mut initial_snap) = if headless {
+        // Default headless dashboard snapshots render the main shell unless an onboarding scene is selected.
+        let settings = AppSettings {
+            onboarding_completed: true,
+            ..AppSettings::default()
+        };
         (AppBridge::headless(), None, UiSnapshot::for_headless(settings))
     } else {
         let (bridge, rx) = AppBridge::new_pair();
         let snap = load_initial_snapshot();
         (bridge, Some(rx), snap)
     };
+    let _ = &mut initial_snap;
+    let background = background_flag && initial_snap.settings.onboarding_completed;
 
     let show_live_preview = initial_snap.settings.show_live_preview_in_hud;
     let init_edge = match initial_snap.settings.hud_position {
@@ -161,6 +177,7 @@ fn main() {
     };
 
     let mut app = App::new_with(spec, move || DashboardState::new(dash_bridge, dash_snap))
+        .transparent(true)
         .keep_running()
         .release_gpu_when_closed();
 
@@ -171,7 +188,7 @@ fn main() {
     let hud_options = OverlayOptions {
         prewarm: !headless,
         keys: KeyPolicy::None,
-        input: OverlayInput::None,
+        input: OverlayInput::Regions,
         level: OverlayLevel::AboveOverlays,
         ..Default::default()
     };
@@ -181,12 +198,11 @@ fn main() {
         OverlaySpec::new(HUD_OVERLAY_KEY, HUD_SIZE, hud_view)
             .options(hud_options)
             .edge(init_edge)
-            .margin(24.0)
+            .margin(20.0)
             .align(Align::Center)
             .sizing(ContentSizing::Fit)
-            .min_size((220.0, 56.0))
-            .max_size((460.0, 88.0))
-            .interactive(false)
+            .min_size((204.0, 68.0))
+            .max_size((480.0, 132.0))
             .release_gpu_after(Duration::from_secs(30))
             .poll(hud_poll)
             .scenes(HUD_SCENES),
@@ -198,14 +214,14 @@ fn main() {
 
     if !headless {
         let quit_handle = app_handle.clone();
-        *tray_slot.lock().expect("tray mutex") = install_tray(
+        *tray_slot.lock().unwrap_or_else(|e| e.into_inner()) = install_tray(
             init_language,
             bridge.clone(),
             move || quit_handle.quit(),
         );
     }
 
-    let orchestrator = cmd_rx_opt.map(|cmd_rx| {
+    let orchestrator = cmd_rx_opt.and_then(|cmd_rx| {
         start_orchestrator(
             bridge.clone(),
             cmd_rx,
@@ -220,7 +236,7 @@ fn main() {
 
     // Ensure background workers and tray icon tear down cleanly once the event loop exits.
     bridge.send(AppCommand::Shutdown);
-    drop(tray_slot.lock().expect("tray mutex").take());
+    drop(tray_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
     if let Some(handle) = orchestrator {
         let _ = handle.join();
     }
@@ -244,10 +260,22 @@ mod tests {
             apply(&mut state);
             match *name {
                 "home" => assert_eq!(state.tab, NavTab::Home),
+                "insights" => assert_eq!(state.tab, NavTab::Insights),
                 "languages" => assert_eq!(state.tab, NavTab::Languages),
+                "languages-modal" => {
+                    assert_eq!(state.tab, NavTab::Settings);
+                    assert!(state.languages_modal_open);
+                }
                 "dictionary" => assert_eq!(state.tab, NavTab::Dictionary),
                 "settings" | "settings-update-ready" | "settings-downloading" => {
                     assert_eq!(state.tab, NavTab::Settings)
+                }
+                "onboarding-welcome"
+                | "onboarding-languages"
+                | "onboarding-downloading"
+                | "onboarding-offline-error"
+                | "onboarding-test" => {
+                    assert!(state.show_onboarding)
                 }
                 other => panic!("unexpected app scene: {other}"),
             }

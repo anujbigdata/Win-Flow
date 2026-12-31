@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
@@ -40,6 +40,10 @@ struct HookShared {
 
 static HOOK_SHARED: OnceLock<Arc<HookShared>> = OnceLock::new();
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn shared_state() -> &'static Arc<HookShared> {
     HOOK_SHARED.get_or_init(|| {
         Arc::new(HookShared {
@@ -63,7 +67,7 @@ impl CapsHook {
         let shared = Arc::clone(shared_state());
         shared.caps_down.store(false, Ordering::Release);
         shared.cancel_on_esc.store(false, Ordering::Release);
-        *shared.tx.lock().expect("hook tx mutex") = Some(event_tx);
+        *lock_unpoisoned(&shared.tx) = Some(event_tx);
 
         let thread_id = Arc::new(AtomicU32::new(0));
         let thread_id_for_worker = Arc::clone(&thread_id);
@@ -104,7 +108,7 @@ impl CapsHook {
     fn shutdown_inner(&mut self) {
         self.shared.cancel_on_esc.store(false, Ordering::Release);
         self.shared.caps_down.store(false, Ordering::Release);
-        *self.shared.tx.lock().expect("hook tx mutex") = None;
+        *lock_unpoisoned(&self.shared.tx) = None;
 
         let tid = self.thread_id.load(Ordering::Acquire);
         if tid != 0 {
@@ -159,42 +163,48 @@ fn hook_thread_main(thread_id: Arc<AtomicU32>, ready_tx: mpsc::SyncSender<Result
 }
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && lparam.0 != 0 {
-        // SAFETY: Win32 guarantees `lparam` points to a valid `KBDLLHOOKSTRUCT` when `code == HC_ACTION`.
-        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let msg = wparam.0 as u32;
-        let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
-        let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
-        let injected = (kb.flags & LLKHF_INJECTED) != Default::default();
+    // Never allow a Rust panic to unwind across the C Win32 hook boundary.
+    let consumed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if code == HC_ACTION as i32
+            && lparam.0 != 0
+            && let Ok(msg) = u32::try_from(wparam.0)
+        {
+            // SAFETY: Win32 guarantees `lparam` points to a valid `KBDLLHOOKSTRUCT` when `code == HC_ACTION`.
+            let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+            let injected = (kb.flags & LLKHF_INJECTED) != Default::default();
 
-        if (is_down || is_up) && !injected {
-            let modifier_held = any_modifier_held();
-            let shared = shared_state();
-            let decision = classify_key_event(
-                kb.vkCode,
-                is_down,
-                is_up,
-                u64::from(kb.time),
-                modifier_held,
-                &shared.caps_down,
-                shared.cancel_on_esc.load(Ordering::Acquire),
-            );
-            match decision {
-                HookDecision::PassThrough => {}
-                HookDecision::Consume(maybe_event) => {
+            if (is_down || is_up) && !injected {
+                let modifier_held = any_modifier_held();
+                let shared = shared_state();
+                let decision = classify_key_event(
+                    kb.vkCode,
+                    is_down,
+                    is_up,
+                    u64::from(kb.time),
+                    modifier_held,
+                    &shared.caps_down,
+                    shared.cancel_on_esc.load(Ordering::Acquire),
+                );
+                if let HookDecision::Consume(maybe_event) = decision {
                     if let Some(ev) = maybe_event
-                        && let Ok(guard) = shared.tx.lock()
-                        && let Some(tx) = guard.as_ref()
+                        && let Some(tx) = lock_unpoisoned(&shared.tx).as_ref()
                     {
                         let _ = tx.send(ev);
                     }
-                    return LRESULT(1);
+                    return true;
                 }
             }
         }
+        false
+    }));
+
+    if matches!(consumed, Ok(true)) {
+        return LRESULT(1);
     }
 
-    // SAFETY: Forward unhandled events down the hook chain as required by Win32.
+    // SAFETY: Forward unhandled events (or panic-recovered events) down the hook chain as required by Win32.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 

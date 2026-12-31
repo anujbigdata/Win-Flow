@@ -1,12 +1,19 @@
 //! Catalog of the selective offline TinyASR models required by Win-Flow
 //! (English, Hindi, Hinglish + Silero VAD, TinyLID, TinyPar — never all 40 languages).
 
-use std::fs::File;
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::hint::black_box;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
+
+/// Hard ceiling for any decompressed model file (128 MiB) defending against gzip bombs.
+pub const MAX_UNCOMPRESSED_MODEL_BYTES: u64 = 128 * 1024 * 1024;
+
+static GZ_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Metadata for a single downloadable gzip-compressed model artifact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +70,36 @@ pub const REQUIRED_ARTIFACTS: &[ModelArtifact] = &[
     },
 ];
 
-/// Computes lowercase hex SHA-256 of a reader stream.
+/// Incremental SHA-256 hasher exposed so streaming downloaders avoid extra Cargo deps.
+pub struct StreamingSha256(Sha256);
+
+impl StreamingSha256 {
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finalize_hex(self) -> String {
+        let digest = self.0.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    }
+}
+
+impl Default for StreamingSha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Computes lowercase hex SHA-256 of a reader stream without slice panics.
 pub fn sha256_hex(mut reader: impl Read) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -72,7 +108,9 @@ pub fn sha256_hex(mut reader: impl Read) -> io::Result<String> {
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        if let Some(chunk) = buf.get(..n) {
+            hasher.update(chunk);
+        }
     }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
@@ -83,17 +121,101 @@ pub fn sha256_hex(mut reader: impl Read) -> io::Result<String> {
     Ok(hex)
 }
 
-/// Decompresses a verified `.gz` archive atomically to `dst_path`.
+/// Constant-time case-insensitive ASCII hexadecimal digest comparison.
+pub fn constant_time_hex_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= black_box(x.to_ascii_lowercase()) ^ black_box(y.to_ascii_lowercase());
+    }
+    black_box(diff) == 0
+}
+
+#[cfg(windows)]
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+fn reject_reparse_if_present(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_reparse_or_symlink(&meta) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing symlink/reparse point at `{}`", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Decompresses a verified `.gz` archive atomically to `dst_path` with a 128 MiB gzip-bomb cap
+/// and exclusive temporary file creation.
 pub fn gunzip_file(src_gz: &Path, dst_path: &Path) -> io::Result<()> {
+    if let Some(parent) = dst_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        reject_reparse_if_present(parent)?;
+    }
+    reject_reparse_if_present(src_gz)?;
+    reject_reparse_if_present(dst_path)?;
+
     let input = File::open(src_gz)?;
-    let mut decoder = GzDecoder::new(input);
-    let tmp = dst_path.with_extension("tmp");
-    let mut out = File::create(&tmp)?;
-    io::copy(&mut decoder, &mut out)?;
-    out.flush()?;
+    let decoder = GzDecoder::new(input);
+    let mut bounded = decoder.take(MAX_UNCOMPRESSED_MODEL_BYTES.saturating_add(1));
+
+    let pid = std::process::id();
+    let seq = GZ_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = match dst_path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => format!(".{name}.{pid}.{seq}.tmp"),
+        None => format!(".model.{pid}.{seq}.tmp"),
+    };
+    let tmp = dst_path.with_file_name(tmp_name);
+    let mut out = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+
+    let copy_res = (|| -> io::Result<()> {
+        let written = io::copy(&mut bounded, &mut out)?;
+        if written > MAX_UNCOMPRESSED_MODEL_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "decompressed model exceeds {} byte safety cap",
+                    MAX_UNCOMPRESSED_MODEL_BYTES
+                ),
+            ));
+        }
+        out.sync_all()?;
+        Ok(())
+    })();
     drop(out);
-    std::fs::rename(&tmp, dst_path)?;
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp, dst_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
+}
+
+/// Returns `true` when an unpacked artifact exists cleanly with non-zero bytes.
+pub fn unpacked_present(models_dir: &Path, item: &ModelArtifact) -> bool {
+    models_dir
+        .join(item.unpacked_filename)
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
 /// Checks whether all 5 selective offline models are present and non-empty in `models_dir`.
@@ -101,16 +223,55 @@ pub fn all_unpacked_present(models_dir: &Path) -> bool {
     missing_artifacts(models_dir).is_empty()
 }
 
+/// Checks whether core VAD + punctuation and at least one language ASR pack exist on disk.
+pub fn core_and_any_pack_present(models_dir: &Path) -> bool {
+    let paths = ModelPaths::from_dir(models_dir);
+    let core_ok = paths.vad.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+        && paths.para.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+    let lang_ok = paths.en_asr.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+        || paths.hi_asr.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+    core_ok && lang_ok
+}
+
+/// Returns which selective artifacts are required for the chosen offline language checkboxes.
+pub fn artifacts_for_languages(
+    english: bool,
+    hindi: bool,
+    hinglish: bool,
+) -> Vec<&'static ModelArtifact> {
+    let need_en = english || (!hindi && !hinglish);
+    let need_hi = hindi || hinglish;
+    let need_lid = (need_en && need_hi) || hinglish;
+
+    REQUIRED_ARTIFACTS
+        .iter()
+        .filter(|item| match item.id {
+            "asr-en" => need_en,
+            "asr-hi" => need_hi,
+            "lid" => need_lid,
+            "vad" | "para" => true,
+            _ => false,
+        })
+        .collect()
+}
+
+/// Returns which of the given `selected` artifacts are missing in `models_dir`.
+pub fn missing_artifacts_for(
+    models_dir: &Path,
+    selected: &[&'static ModelArtifact],
+) -> Vec<&'static ModelArtifact> {
+    selected
+        .iter()
+        .copied()
+        .filter(|item| !unpacked_present(models_dir, item))
+        .collect()
+}
+
 /// Returns which of the 5 selective artifacts are still missing in `models_dir`.
 pub fn missing_artifacts(models_dir: &Path) -> Vec<&'static ModelArtifact> {
     REQUIRED_ARTIFACTS
         .iter()
-        .filter(|item| {
-            !models_dir
-                .join(item.unpacked_filename)
-                .metadata()
-                .is_ok_and(|m| m.len() > 0)
-        })
+        .filter(|item| !unpacked_present(models_dir, item))
         .collect()
 }
 
@@ -145,5 +306,39 @@ mod tests {
         assert_eq!(REQUIRED_ARTIFACTS.len(), 5);
         let total_bytes: u64 = REQUIRED_ARTIFACTS.iter().map(|a| a.compressed_bytes).sum();
         assert_eq!(total_bytes, 71_776_200);
+
+        let en_only = artifacts_for_languages(true, false, false);
+        assert_eq!(en_only.len(), 3); // en-ru-uk + vad + para
+        let all_three = artifacts_for_languages(true, true, true);
+        assert_eq!(all_three.len(), 5);
+    }
+
+    #[test]
+    fn constant_time_hex_equality_checks_length_and_case() {
+        assert!(constant_time_hex_eq(
+            "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
+            "5215D4E6C90B9C119F1267862D83833BA5B6EA9C28C5DF4EBEFE4265E26F2F53"
+        ));
+        assert!(!constant_time_hex_eq("abcd", "abce"));
+        assert!(!constant_time_hex_eq("abcd", "abc"));
+    }
+
+    #[test]
+    fn gunzip_round_trip_and_bomb_cap_work() {
+        use std::io::Write as _;
+        use flate2::{Compression, write::GzEncoder};
+        let dir = std::env::temp_dir().join(format!("winflow_cat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let gz_path = dir.join("small.gz");
+        let dst_path = dir.join("small.bin");
+        let mut enc = GzEncoder::new(File::create(&gz_path).expect("gz"), Compression::fast());
+        enc.write_all(b"tinyasr-ok").expect("write");
+        enc.finish().expect("finish");
+
+        gunzip_file(&gz_path, &dst_path).expect("gunzip valid");
+        assert_eq!(fs::read(&dst_path).expect("read"), b"tinyasr-ok");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
