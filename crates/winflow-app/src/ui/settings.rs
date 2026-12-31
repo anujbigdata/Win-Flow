@@ -14,7 +14,7 @@ use crate::ui::widgets::{
     grouped_card, hairline, page_column, page_header, section_kicker, setting_row,
     setting_toggle_row, status_pill,
 };
-use crate::updater::{RELEASE_PAGE_URL, UpdatePhase};
+use crate::updater::UpdatePhase;
 
 pub(crate) fn view(
     s: &DashboardState,
@@ -487,19 +487,24 @@ fn build_updates_card(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
 
     let title = format!("Win-Flow v{}", upd.current_version);
 
+    let edition_hint = if upd.is_portable {
+        "Portable · Auto-updates in place".to_owned()
+    } else {
+        String::new()
+    };
+
     let (subtitle, control) = match &upd.phase {
         UpdatePhase::Disabled { reason } => (
             reason.clone(),
-            Button::new("Releases")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut DashboardState| {
-                    s.send(AppCommand::OpenReleaseUrl(RELEASE_PAGE_URL.to_owned()))
-                })
-                .build(kit),
+            status_pill(
+                p.theme.text_secondary,
+                "Dev build".to_owned(),
+                p.surface_subtle,
+                p.theme.text_secondary,
+            ),
         ),
         UpdatePhase::Idle => (
-            String::new(),
+            edition_hint.clone(),
             Button::new("Check")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -550,7 +555,7 @@ fn build_updates_card(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
             status_pill(p.accent, "Restarting...".to_owned(), p.accent_soft, p.accent),
         ),
         UpdatePhase::UpToDate => (
-            String::new(),
+            edition_hint.clone(),
             row()
                 .gap(space::S2)
                 .center_y()
@@ -569,19 +574,14 @@ fn build_updates_card(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
                         .build(kit),
                 ),
         ),
-        UpdatePhase::DownloadRequired { version, url } => {
-            let target_url = url.clone();
-            (
-                format!("v{version} available"),
-                Button::new("Download")
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut DashboardState| {
-                        s.send(AppCommand::OpenReleaseUrl(target_url.clone()))
-                    })
-                    .build(kit),
-            )
-        }
+        UpdatePhase::DownloadRequired { version, .. } => (
+            format!("v{version} available"),
+            Button::new("Download Update")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut DashboardState| s.send(AppCommand::CheckForUpdates))
+                .build(kit),
+        ),
         UpdatePhase::Error { message } => (
             message.clone(),
             Button::new("Retry")

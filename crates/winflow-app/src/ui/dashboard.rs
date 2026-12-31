@@ -19,12 +19,14 @@ use crate::bridge::{AppBridge, AppCommand, UiSnapshot};
 use crate::downloader::ModelDownloadPhase;
 use crate::gpu::GpuDeviceSummary;
 use crate::theme::{
-    ICON_BOOK, ICON_CHEVRON_RIGHT, ICON_GLOBE, ICON_HOME, ICON_INSIGHTS, ICON_SLIDERS, ICON_WAVE,
-    WinFlowPalette, app_kit_for, radii,
+    ICON_BOOK, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_DOWNLOAD, ICON_GLOBE, ICON_HOME,
+    ICON_INSIGHTS, ICON_SLIDERS, ICON_WAVE, WinFlowPalette, app_kit_for, radii,
 };
 use crate::ui::languages::build_manage_languages_modal;
 use crate::ui::onboarding::OnboardingStep;
-use crate::ui::widgets::{GlassTier, apply_window_glass_material, glass_modal_overlay, status_pill};
+use crate::ui::widgets::{
+    GlassTier, apply_glass_surface, apply_window_glass_material, glass_modal_overlay, status_pill,
+};
 use crate::updater::UpdatePhase;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,6 +65,7 @@ pub(crate) struct DashboardState {
     pub onb_extra_codes: Vec<String>,
     pub show_all_languages: bool,
     pub language_region_filter: usize,
+    pub dismissed_update_version: Option<String>,
     pub snapshot: UiSnapshot,
     pub bridge: AppBridge,
     pub history_search: TextEdit,
@@ -90,6 +93,7 @@ impl DashboardState {
             onb_extra_codes: Vec::new(),
             show_all_languages: false,
             language_region_filter: 0,
+            dismissed_update_version: None,
             snapshot,
             bridge,
             history_search: TextEdit::new(""),
@@ -120,6 +124,13 @@ pub(crate) type AppScene = (&'static str, fn(&mut DashboardState));
 
 pub(crate) const APP_SCENES: &[AppScene] = &[
     ("home", scene_home),
+    ("home-update-ready", |s| {
+        scene_home(s);
+        s.snapshot.update.phase = UpdatePhase::Ready {
+            version: "0.7.0".to_owned(),
+        };
+        s.snapshot.update.progress_frac = 1000;
+    }),
     ("insights", |s| {
         scene_home(s);
         s.tab = NavTab::Insights;
@@ -372,7 +383,118 @@ pub(crate) fn dashboard_view(s: &DashboardState, cx: &mut Cx<DashboardState>) ->
         ));
     }
 
+    if let Some(corner_popup) = build_corner_update_popup(s, &p, &kit) {
+        shell = shell.child(corner_popup);
+    }
+
     shell
+}
+
+fn build_corner_update_popup(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> Option<El> {
+    let (version, restarting) = match &s.snapshot.update.phase {
+        UpdatePhase::Ready { version } | UpdatePhase::Installed { version } => {
+            if s.dismissed_update_version.as_deref() == Some(version.as_str()) {
+                return None;
+            }
+            (version.clone(), false)
+        }
+        UpdatePhase::Restarting { version } => (version.clone(), true),
+        _ => return None,
+    };
+
+    let busy_guard = s.snapshot.is_listening || s.snapshot.downloading_models;
+    let dismiss_ver = version.clone();
+
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(space::S2)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().size(24.0, 24.0)
+                        .radius(7.0)
+                        .center()
+                        .fill(p.accent_soft)
+                        .child(icon(&ICON_DOWNLOAD, 13.0).color(p.accent)),
+                )
+                .child(
+                    text(format!("Update Ready · v{version}"))
+                        .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                        .color(p.theme.text),
+                ),
+        );
+
+    if !restarting {
+        header = header.child(
+            el().key("corner-update-dismiss")
+                .role("button")
+                .label("Dismiss update notice")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .center()
+                .hover(p.theme.hover)
+                .on_press(move |s: &mut DashboardState| {
+                    s.dismissed_update_version = Some(dismiss_ver.clone());
+                })
+                .child(icon(&ICON_CLOSE, 11.0).color(p.theme.text_secondary)),
+        );
+    }
+
+    let detail = if restarting {
+        format!("Closing Win-Flow to install v{version} and relaunch...")
+    } else if busy_guard {
+        format!("v{version} downloaded in background. Finish active task to restart.")
+    } else {
+        format!("Win-Flow v{version} was downloaded in the background. Restart to apply.")
+    };
+
+    let action_btn = if restarting {
+        status_pill(
+            p.accent,
+            "Restarting...".to_owned(),
+            p.accent_soft,
+            p.accent,
+        )
+    } else {
+        Button::new("Restart to Update")
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Small)
+            .disabled(busy_guard)
+            .on_press(|s: &mut DashboardState| s.send(AppCommand::InstallUpdate))
+            .build(kit)
+    };
+
+    let card = apply_glass_surface(
+        col()
+            .key("corner-update-card")
+            .w(316.0)
+            .padding(14.0)
+            .gap(10.0)
+            .child(header)
+            .child(
+                text(detail)
+                    .font(TextStyle::new(12.0, 400.0).lh(16.5))
+                    .color(p.theme.text_secondary)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(row().w_full().justify_end().child(action_btn)),
+        p,
+        GlassTier::Modal,
+        radii::CARD,
+    );
+
+    Some(
+        el().key("corner-update-anchor")
+            .pin(None, None, Some(20.0), Some(20.0))
+            .child(card),
+    )
 }
 
 fn build_sidebar(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
@@ -538,7 +660,7 @@ fn build_sidebar_dock(s: &DashboardState, p: &WinFlowPalette, kit: &Kit, compact
     .build(kit)
     .w_full();
 
-    col()
+    let mut dock = col()
         .key("sidebar-status-dock")
         .w_full()
         .gap(10.0)
@@ -548,8 +670,32 @@ fn build_sidebar_dock(s: &DashboardState, p: &WinFlowPalette, kit: &Kit, compact
                 .h(1.0)
                 .fill(p.hairline)
                 .a11y_hidden(),
-        )
-        .child(
+        );
+
+    if let UpdatePhase::Downloading { version } = &s.snapshot.update.phase {
+        let pct = (f32::from(s.snapshot.update.progress_frac) / 10.0)
+            .clamp(0.0, 100.0)
+            .round() as u32;
+        dock = dock.child(
+            row()
+                .key("sidebar-update-progress")
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    text(format!("Downloading v{version}"))
+                        .font(TextStyle::new(11.0, 500.0).lh(14.0))
+                        .color(p.accent),
+                )
+                .child(
+                    text(format!("{pct}%"))
+                        .font(TextStyle::new(11.0, 500.0).lh(14.0))
+                        .color(p.theme.text_secondary),
+                ),
+        );
+    }
+
+    dock.child(
             row()
                 .w_full()
                 .center_y()

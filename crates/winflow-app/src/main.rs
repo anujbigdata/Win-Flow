@@ -18,6 +18,7 @@ mod downloader;
 mod gpu;
 #[cfg(target_os = "windows")]
 mod ipc;
+mod portable_updater;
 mod theme;
 mod tray;
 mod ui;
@@ -232,6 +233,7 @@ fn main() {
     #[cfg(target_os = "windows")]
     {
         let _ = winflow_win32::window_icon::set_process_app_user_model_id("com.winflow.app");
+        portable_updater::run_if_asked_portable_apply();
         handle_windows_update_apply_flags();
         handle_windows_installer_flags();
     }
@@ -541,7 +543,7 @@ mod tests {
                 DashboardState::new(AppBridge::headless(), UiSnapshot::for_headless(settings.clone()));
             apply(&mut state);
             match *name {
-                "home" => assert_eq!(state.tab, NavTab::Home),
+                "home" | "home-update-ready" => assert_eq!(state.tab, NavTab::Home),
                 "insights" => assert_eq!(state.tab, NavTab::Insights),
                 "languages" | "languages-expanded" => assert_eq!(state.tab, NavTab::Languages),
                 "languages-modal" => {

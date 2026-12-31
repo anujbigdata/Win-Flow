@@ -19,6 +19,8 @@ pub mod autostart;
 #[cfg(target_os = "windows")]
 pub mod caps_hook;
 #[cfg(target_os = "windows")]
+pub mod elevate;
+#[cfg(target_os = "windows")]
 pub mod focus;
 #[cfg(target_os = "windows")]
 pub mod hud_pill;

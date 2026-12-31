@@ -34,6 +34,7 @@ pub(crate) const FEED_CHANNEL: &str = "stable";
 
 pub(crate) const RELEASE_MANIFEST_URL: &str =
     "https://github.com/anujbigdata/Win-Flow/releases/latest/download/latest.json";
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const RELEASE_PAGE_URL: &str = "https://github.com/anujbigdata/Win-Flow/releases/latest";
 
 /// Default Ed25519 verifying public key matching `%LOCALAPPDATA%\WinFlow\signing\release-ed25519.key`
@@ -146,10 +147,9 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
 }
 
 #[derive(Clone, Debug, Default)]
-struct CapturedReleaseMeta {
-    version: String,
-    notes: Option<String>,
-    external_url: Option<String>,
+pub(crate) struct CapturedReleaseMeta {
+    pub version: String,
+    pub notes: Option<String>,
 }
 
 struct WinFlowFeed {
@@ -187,18 +187,10 @@ impl Feed for WinFlowFeed {
                     cand.app, cand.artifact
                 )));
             }
-            let external_url = self
-                .inner
-                .external_artifact_url(ctx, "windows-x64-setup")
-                .or_else(|| match &cand.offer.delivery {
-                    rune_update::model::DeliveryMode::ExternalDownload { url } => Some(url.clone()),
-                    _ => None,
-                });
             if let Ok(mut guard) = self.captured.lock() {
                 *guard = Some(CapturedReleaseMeta {
                     version: cand.offer.version.clone(),
                     notes: cand.offer.notes.clone(),
-                    external_url,
                 });
             }
         }
@@ -328,9 +320,23 @@ fn build_updater_config(updates_dir: PathBuf, auto_check: bool) -> UpdaterConfig
     cfg
 }
 
-/// Host controller bridging `rune_update::service::UpdaterService` into Win-Flow's orchestrator.
+pub(crate) enum QuitConsent {
+    Service(Attempt),
+    Portable,
+}
+
+fn is_parent_writable(exe: &Path) -> bool {
+    exe.parent()
+        .and_then(|root| root.parent())
+        .is_some_and(crate::portable_updater::is_dir_writable)
+}
+
+/// Host controller bridging `rune_update::service::UpdaterService` (for per-user `setup.exe`
+/// installs) and [`PortableUpdater`] (for portable ZIP & protected-parent installs) into
+/// Win-Flow's orchestrator.
 pub(crate) struct UpdaterHost {
     service: Option<UpdaterService>,
+    portable: Option<crate::portable_updater::PortableUpdater>,
     captured: Arc<Mutex<Option<CapturedReleaseMeta>>>,
     ui_state: UpdateUiState,
     handoff_restarting: Option<String>,
@@ -349,6 +355,7 @@ impl UpdaterHost {
         if let UpdatePhase::Disabled { .. } = initial_state.phase {
             return Self {
                 service: None,
+                portable: None,
                 captured: Arc::new(Mutex::new(None)),
                 ui_state: initial_state,
                 handoff_restarting: None,
@@ -359,6 +366,7 @@ impl UpdaterHost {
         let Some(exe) = exe_path else {
             return Self {
                 service: None,
+                portable: None,
                 captured: Arc::new(Mutex::new(None)),
                 ui_state: UpdateUiState {
                     phase: UpdatePhase::Disabled {
@@ -388,16 +396,41 @@ impl UpdaterHost {
         waker: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let _ = std::fs::create_dir_all(&updates_dir);
-        let store_path = updates_dir.join("updater-store.json");
-        let store = Arc::new(FileUpdateStore::new(store_path));
-
         let captured = Arc::new(Mutex::new(None));
         let feed: Arc<dyn Feed> = Arc::new(WinFlowFeed::new(manifest_url, Arc::clone(&captured)));
-        let hooks: Arc<dyn UpdateHooks> = Arc::new(WinFlowHooks {
-            open_url: Arc::new(open_release_url_in_browser),
-        });
 
         let is_installed = !is_portable_install(&exe);
+        let use_service = is_installed && is_parent_writable(&exe);
+
+        if !use_service {
+            let portable = crate::portable_updater::PortableUpdater::start(
+                exe,
+                updates_dir,
+                cfg,
+                feed,
+                Arc::clone(&captured),
+                waker,
+            );
+            let mut host = Self {
+                service: None,
+                portable: Some(portable),
+                captured,
+                ui_state: initial_state,
+                handoff_restarting: None,
+                last_error: None,
+            };
+            host.refresh_ui_state();
+            return host;
+        }
+
+        let store_path = updates_dir.join("updater-store.json");
+        let store = Arc::new(FileUpdateStore::new(store_path));
+        let hooks: Arc<dyn UpdateHooks> = Arc::new(WinFlowHooks {
+            open_url: Arc::new(|_| {
+                Err("In-app updates only: external browser redirects are disabled".to_owned())
+            }),
+        });
+
         let platform_cfg = cfg.clone();
         let platform_feed = Arc::clone(&feed);
         let platform_hooks = Arc::clone(&hooks);
@@ -407,9 +440,9 @@ impl UpdaterHost {
         let make: MakePlatform = Box::new(move || {
             #[cfg(target_os = "windows")]
             let win_opts = WindowsOptions {
-                product: is_installed.then(crate::winflow_product_spec),
+                product: Some(crate::winflow_product_spec()),
                 relaunch_args: Some(Vec::new()),
-                external_installer_url: Some(RELEASE_PAGE_URL.to_owned()),
+                external_installer_url: None,
                 force_owned,
                 ..Default::default()
             };
@@ -435,6 +468,7 @@ impl UpdaterHost {
 
         let mut host = Self {
             service: Some(service),
+            portable: None,
             captured,
             ui_state: initial_state,
             handoff_restarting: None,
@@ -453,6 +487,11 @@ impl UpdaterHost {
     }
 
     pub(crate) fn poll(&mut self) -> bool {
+        if let Some(ref mut portable) = self.portable {
+            let changed = portable.poll();
+            self.refresh_ui_state();
+            return changed;
+        }
         let Some(svc) = self.service.as_mut() else {
             return false;
         };
@@ -475,6 +514,11 @@ impl UpdaterHost {
 
     pub(crate) fn check_now(&mut self) -> bool {
         self.last_error = None;
+        if let Some(ref portable) = self.portable {
+            portable.check();
+            self.refresh_ui_state();
+            return true;
+        }
         let Some(svc) = self.service.as_mut() else {
             return false;
         };
@@ -485,6 +529,11 @@ impl UpdaterHost {
 
     pub(crate) fn install_now(&mut self) -> bool {
         self.last_error = None;
+        if let Some(ref portable) = self.portable {
+            let ok = portable.install();
+            self.refresh_ui_state();
+            return ok;
+        }
         let Some(svc) = self.service.as_mut() else {
             return false;
         };
@@ -499,6 +548,9 @@ impl UpdaterHost {
     }
 
     pub(crate) fn set_auto_check_enabled(&mut self, enabled: bool) {
+        if let Some(ref portable) = self.portable {
+            portable.set_auto_check_enabled(enabled);
+        }
         if let Some(svc) = self.service.as_mut() {
             svc.set_auto_check_enabled(enabled);
         }
@@ -510,36 +562,79 @@ impl UpdaterHost {
         }
     }
 
-    pub(crate) fn pending_quit_consent(&self) -> Option<Attempt> {
-        self.service.as_ref()?.pending_quit_consent()
+    pub(crate) fn pending_quit_consent(&self) -> Option<QuitConsent> {
+        if let Some(ref portable) = self.portable {
+            return portable.pending_quit_consent().then_some(QuitConsent::Portable);
+        }
+        self.service
+            .as_ref()?
+            .pending_quit_consent()
+            .map(QuitConsent::Service)
     }
 
-    pub(crate) fn approve_quit(&mut self, attempt: Attempt) {
-        if let Some(svc) = self.service.as_mut() {
-            svc.approve_quit(attempt);
+    pub(crate) fn approve_quit(&mut self, attempt: QuitConsent) {
+        match attempt {
+            QuitConsent::Portable => {
+                if let Some(ref portable) = self.portable {
+                    portable.approve_quit();
+                }
+            }
+            QuitConsent::Service(a) => {
+                if let Some(svc) = self.service.as_mut() {
+                    svc.approve_quit(a);
+                }
+            }
         }
     }
 
-    pub(crate) fn defer_quit(&mut self, attempt: Attempt) {
+    pub(crate) fn defer_quit(&mut self, attempt: QuitConsent) {
         self.handoff_restarting = None;
-        if let Some(svc) = self.service.as_mut() {
-            svc.defer_quit(attempt);
+        match attempt {
+            QuitConsent::Portable => {
+                if let Some(ref portable) = self.portable {
+                    portable.defer_quit();
+                }
+            }
+            QuitConsent::Service(a) => {
+                if let Some(svc) = self.service.as_mut() {
+                    svc.defer_quit(a);
+                }
+            }
         }
     }
 
     pub(crate) fn take_handoff_quit(&mut self) -> bool {
+        if let Some(ref portable) = self.portable {
+            return portable.take_handoff_quit();
+        }
         self.service
             .as_mut()
             .is_some_and(UpdaterService::take_handoff_quit)
     }
 
     pub(crate) fn shutdown(&mut self) {
+        if let Some(mut portable) = self.portable.take() {
+            portable.shutdown();
+        }
         if let Some(mut svc) = self.service.take() {
             svc.finish_quit();
         }
     }
 
     fn refresh_ui_state(&mut self) {
+        if let Some(ref portable) = self.portable {
+            let p = portable.snapshot();
+            self.ui_state = UpdateUiState {
+                current_version: env!("CARGO_PKG_VERSION").to_owned(),
+                phase: p.phase,
+                notes: p.notes,
+                downloaded_bytes: p.downloaded_bytes,
+                total_bytes: p.total_bytes,
+                progress_frac: p.progress_frac,
+                is_portable: self.ui_state.is_portable,
+            };
+            return;
+        }
         let Some(svc) = self.service.as_ref() else {
             return;
         };
@@ -607,7 +702,7 @@ impl UpdaterHost {
     fn map_view(
         &self,
         view: &View,
-        captured: Option<&CapturedReleaseMeta>,
+        _captured: Option<&CapturedReleaseMeta>,
         _downloaded: &mut u64,
         _total: &mut u64,
         frac: &mut u16,
@@ -640,15 +735,9 @@ impl UpdaterHost {
                     version: version.clone(),
                 }
             }
-            View::DownloadRequired(version) => {
-                let url = captured
-                    .and_then(|c| c.external_url.clone())
-                    .unwrap_or_else(|| RELEASE_PAGE_URL.to_owned());
-                UpdatePhase::DownloadRequired {
-                    version: version.clone(),
-                    url,
-                }
-            }
+            View::DownloadRequired(version) => UpdatePhase::Error {
+                message: format!("Could not stage v{version} automatically. Click Retry to try again."),
+            },
             View::Installing(version) => UpdatePhase::Restarting {
                 version: version.clone(),
             },

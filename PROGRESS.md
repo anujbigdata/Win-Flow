@@ -162,3 +162,17 @@ Option C2 (`~16.5 MB` idle daemon RAM) and the full 38-pack TinyASR multi-langua
   - Moved `CaptureSession::start` onto an asynchronous `winflow-audio-open` worker thread guarded by an atomic `audio_open_gen` generation counter so `CapsDown` shows the HUD immediately and never blocks key handling.
   - Preserved `KBDLLHOOKSTRUCT.time` (`wrapping_sub` 32-bit delta via `resolve_caps_up_machine_ms`) in `crates/winflow-app/src/bridge.rs` so single-click duration is measured cleanly regardless of background I/O.
   - Extended `CaptureSession::start` in `crates/winflow-audio/src/capture.rs` to fall back to the system default microphone on `DeviceNotFound`, and raised `default_hold_threshold_ms()` to `350` ms in `crates/winflow-core/src/config.rs`.
+
+
+---
+
+## Silent In-App Auto-Updater (Installed + Portable), Corner Pop-Up & GitHub Actions Release
+- **Eliminated Browser Redirects & Fixed Portable Self-Updating:**
+  - Added `crates/winflow-app/src/portable_updater.rs` (`PortableUpdater` + `--apply-portable-update` detached swap helper with `.old-<pid>` rollback protection and automatic relaunch) for portable ZIP directories and protected-parent directories (`C:\Win-Flow\`, `C:\Program Files\Win-Flow\`).
+  - Added `crates/winflow-win32/src/elevate.rs` (`launch_elevated_setup`) so read-only / UAC-protected directories still download and install `setup.exe --quiet --root ...` inside the app without opening a browser.
+  - Updated `crates/winflow-app/src/updater.rs` and `crates/winflow-app/src/main.rs` so background checks automatically download & verify updates (Ed25519 + SHA-256 + monotonic sequence), and `View::DownloadRequired` never triggers browser redirects.
+- **Main-Screen Corner Update Pop-Up & Sidebar Progress:**
+  - Added bottom-right Liquid Glass corner pop-up card (`build_corner_update_popup`) and sidebar background download progress (`sidebar-update-progress`) in `crates/winflow-app/src/ui/dashboard.rs`.
+  - Updated `crates/winflow-app/src/ui/settings.rs` to keep all update/retry states inside the app (`UpToDate`, `Checking`, `Downloading`, `Ready`, `Restarting`, `Error`).
+- **Automated CI/CD Release Pipeline:**
+  - Added `.github/workflows/release.yml` (tag `v*.*.*` trigger, tests, release build, `winflow-pack` bundling & Ed25519 signing using repository secret `WINFLOW_UPDATE_SIGNING_KEY`, GitHub Releases publishing).
