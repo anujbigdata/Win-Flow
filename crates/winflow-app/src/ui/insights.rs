@@ -8,9 +8,7 @@ use rune::tok::space;
 use rune::{El, ScrollSpec, TextStyle, col, el, icon, row, text};
 use winflow_core::{DayActivityBucket, InsightsReport};
 
-use crate::theme::{
-    ICON_APP, ICON_BOOK, ICON_FLAME, ICON_SHIELD, WinFlowPalette, radii,
-};
+use crate::theme::{ICON_APP, ICON_BOOK, ICON_FLAME, WinFlowPalette};
 use crate::ui::dashboard::DashboardState;
 use crate::ui::widgets::{
     hairline, page_column, status_pill, surface_card, underline_tab,
@@ -28,42 +26,10 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette) -> El {
     let report = s.snapshot.history.insights(now_ms);
     let subtab = s.insights_subtab;
 
-    let header = row()
+    let header = text("Insights")
         .key("insights-header-row")
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(space::S3)
-        .child(
-            col()
-                .gap(4.0)
-                .child(
-                    text("Insights")
-                        .font(TextStyle::new(23.0, 600.0).lh(29.0))
-                        .color(p.theme.text),
-                )
-                .child(
-                    text("Your voice speed, app habits, and streaks — computed 100% offline.")
-                        .font(TextStyle::new(13.0, 400.0).lh(18.0))
-                        .color(p.theme.text_secondary),
-                ),
-        )
-        .child(
-            row()
-                .px(10.0)
-                .py(5.0)
-                .gap(6.0)
-                .center_y()
-                .radius(radii::PILL)
-                .continuous_corners()
-                .fill(p.success_soft)
-                .child(icon(&ICON_SHIELD, 13.0).color(p.success))
-                .child(
-                    text("On-Device Only")
-                        .font(TextStyle::new(11.5, 600.0).lh(14.0))
-                        .color(p.success),
-                ),
-        );
+        .font(TextStyle::new(22.0, 600.0).lh(28.0))
+        .color(p.theme.text);
 
     let tab_bar = col()
         .key("insights-tabs-wrap")
@@ -73,7 +39,7 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette) -> El {
                 .key("insights-tabs")
                 .gap(24.0)
                 .center_y()
-                .child(underline_tab(p, "ins-tab-0", "Your Usage", subtab == 0, |s| {
+                .child(underline_tab(p, "ins-tab-0", "Usage", subtab == 0, |s| {
                     s.insights_subtab = 0;
                 }))
                 .child(underline_tab(
@@ -274,20 +240,11 @@ fn build_total_words_card(report: &InsightsReport, p: &WinFlowPalette) -> El {
     let words = report.stats.total_words;
     let saved_mins = report.stats.estimated_time_saved_secs / 60;
     let saved_badge = if report.stats.estimated_time_saved_secs == 0 {
-        "Ready to dictate".to_owned()
+        "Ready".to_owned()
     } else if saved_mins == 0 {
         format!("{}s saved", report.stats.estimated_time_saved_secs)
     } else {
-        format!("{saved_mins} min saved")
-    };
-
-    let book_pages = (words as f64 / 280.0).max(0.0);
-    let flavor = if words == 0 {
-        "Hold CapsLock in any app to start tracking offline words.".to_owned()
-    } else if book_pages >= 1.0 {
-        format!("That's roughly {:.1} pages of clear writing.", book_pages)
-    } else {
-        "Every session stays private inside local storage.".to_owned()
+        format!("{saved_mins}m saved")
     };
 
     // Build crisp proportional bar + neat wrapping legend underneath (prevents segment overflow).
@@ -352,18 +309,11 @@ fn build_total_words_card(report: &InsightsReport, p: &WinFlowPalette) -> El {
                 .child(status_pill(p.success, saved_badge, p.success_soft, p.success)),
         )
         .child(
-            text("TOTAL WORDS DICTATED")
+            text("WORDS DICTATED")
                 .font(TextStyle::new(10.5, 600.0).lh(13.0))
                 .color(p.theme.text_secondary),
         )
         .child(hairline(p, "ins-words-sep"))
-        .child(
-            text(flavor)
-                .font(TextStyle::new(12.5, 400.0).lh(17.0))
-                .color(p.theme.text_secondary)
-                .wrap()
-                .w_full(),
-        )
         .child(bar)
         .child(legend_row)
 }
@@ -416,19 +366,16 @@ fn build_app_usage_card(report: &InsightsReport, p: &WinFlowPalette) -> El {
         let bar_track = el()
             .grow(1.0)
             .min_w(0.0)
-            .h(22.0)
+            .h(10.0)
+            .radius(5.0)
+            .continuous_corners()
+            .fill(p.surface_subtle)
             .child(
                 el().w_frac(width_frac)
                     .h_full()
-                    .radius(6.0)
+                    .radius(5.0)
                     .continuous_corners()
-                    .fill(bar_color)
-                    .center()
-                    .child(
-                        text(format!("{pct}%"))
-                            .font(TextStyle::new(11.0, 600.0).lh(13.0))
-                            .color(p.cta_fg),
-                    ),
+                    .fill(bar_color),
             );
 
         card = card.child(
@@ -451,7 +398,7 @@ fn build_app_usage_card(report: &InsightsReport, p: &WinFlowPalette) -> El {
                 )
                 .child(bar_track)
                 .child(
-                    text(format!("{} w", bucket.words))
+                    text(format!("{pct}% · {} w", bucket.words))
                         .font(TextStyle::new(11.5, 500.0).lh(14.0))
                         .color(p.theme.text_secondary),
                 ),

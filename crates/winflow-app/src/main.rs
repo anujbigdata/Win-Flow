@@ -181,6 +181,10 @@ fn main() {
         .keep_running()
         .release_gpu_when_closed();
 
+    if !headless {
+        let _ = rune::set_app_icon(include_bytes!("../assets/notification-icon.png"));
+    }
+
     if background {
         app = app.windowless();
     }

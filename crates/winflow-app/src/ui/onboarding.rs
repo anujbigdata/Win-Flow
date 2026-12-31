@@ -185,106 +185,81 @@ fn step_pills(p: &WinFlowPalette, active: OnboardingStep) -> El {
 }
 
 fn step_welcome(_s: &DashboardState, p: &WinFlowPalette) -> El {
-    let highlights = row()
-        .key("onb-welcome-tiles")
+    let items = col()
+        .key("onb-welcome-rows")
         .w_full()
-        .gap(12.0)
-        .child(feature_tile(
+        .gap(10.0)
+        .child(welcome_row(
             p,
             "tile-privacy",
             &ICON_SHIELD,
-            "100% Offline Privacy",
-            "Speech recognition stays locally on your Windows PC — zero cloud uploads or accounts.",
+            "Offline on-device recognition",
         ))
-        .child(feature_tile(
+        .child(welcome_row(
             p,
             "tile-caps",
             &ICON_KEYBOARD,
-            "Instant CapsLock",
-            "Hold for push-to-talk, tap for hands-free, or auto-copy when no field is focused.",
+            "Hold or tap CapsLock anywhere",
         ))
-        .child(feature_tile(
+        .child(welcome_row(
             p,
             "tile-langs",
             &ICON_GLOBE,
-            "3 Focused Languages",
-            "English, Hindi (देवनागरी), and Hinglish run cleanly with selective ~68.5 MiB weights.",
+            "English, Hindi & Hinglish (~68.5 MiB)",
         ));
 
     col()
         .key("onb-welcome")
         .w_full()
-        .gap(20.0)
+        .gap(22.0)
         .child(
             col()
-                .gap(8.0)
-                .child(status_pill(
-                    p.success,
-                    "100% Open Source & Local".to_owned(),
-                    p.success_soft,
-                    p.success,
-                ))
+                .gap(6.0)
                 .child(
-                    text("Speak naturally anywhere on Windows.")
-                        .font(TextStyle::new(26.0, 700.0).lh(32.0))
+                    text("Win-Flow")
+                        .font(TextStyle::new(26.0, 600.0).lh(32.0))
                         .color(p.theme.text),
                 )
                 .child(
-                    text("Let's choose your offline languages, fetch the tiny verified speech pack, and verify your microphone in under a minute.")
-                        .font(TextStyle::new(13.5, 400.0).lh(19.0))
-                        .color(p.theme.text_secondary)
-                        .wrap()
-                        .w_full(),
+                    text("Offline voice dictation for Windows.")
+                        .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                        .color(p.theme.text_secondary),
                 ),
         )
-        .child(highlights)
+        .child(items)
         .child(
             row()
                 .w_full()
                 .center_y()
-                .justify_between()
-                .child(
-                    text("Models are verified by SHA-256 checksums before unpacking.")
-                        .font(TextStyle::new(12.0, 400.0).lh(16.0))
-                        .color(p.theme.text_secondary),
-                )
+                .justify_end()
                 .child(primary_pill_cta(p, "onb-welcome-next", "Get Started", |s| {
                     s.onb_step = OnboardingStep::SelectLanguages;
                 })),
         )
 }
 
-fn feature_tile(
+fn welcome_row(
     p: &WinFlowPalette,
     key: &'static str,
     glyph: &'static rune::Icon,
     title: &str,
-    desc: &str,
 ) -> El {
-    surface_card(p, key)
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(14.0)
-        .gap(8.0)
-        .child(
-            el().size(28.0, 28.0)
-                .radius(8.0)
-                .continuous_corners()
-                .center()
-                .fill(p.accent_soft)
-                .child(icon(glyph, 14.0).color(p.accent)),
-        )
+    row()
+        .key(key)
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(12.0)
+        .center_y()
+        .radius(radii::PANEL)
+        .continuous_corners()
+        .fill(p.surface_subtle)
+        .border(1.0, p.hairline)
+        .child(icon(glyph, 15.0).color(p.theme.text_secondary))
         .child(
             text(title.to_owned())
-                .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                .font(TextStyle::new(13.5, 500.0).lh(18.0))
                 .color(p.theme.text),
-        )
-        .child(
-            text(desc.to_owned())
-                .font(TextStyle::new(11.5, 400.0).lh(16.0))
-                .color(p.theme.text_secondary)
-                .wrap()
-                .w_full(),
         )
 }
 
@@ -429,16 +404,9 @@ fn step_select_languages(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> E
             col()
                 .gap(4.0)
                 .child(
-                    text("Choose your languages")
+                    text("Languages")
                         .font(TextStyle::new(21.0, 600.0).lh(26.0))
                         .color(p.theme.text),
-                )
-                .child(
-                    text("Select any combination of Win-Flow's 3 offline languages. Only needed models will be downloaded.")
-                        .font(TextStyle::new(13.0, 400.0).lh(18.0))
-                        .color(p.theme.text_secondary)
-                        .wrap()
-                        .w_full(),
                 ),
         )
         .child(cards)
@@ -710,16 +678,9 @@ fn step_download_models(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El
             col()
                 .gap(4.0)
                 .child(
-                    text("Downloading selective offline models")
+                    text("Download models")
                         .font(TextStyle::new(21.0, 600.0).lh(26.0))
                         .color(p.theme.text),
-                )
-                .child(
-                    text("Streamed directly via Rust TLS with constant-time SHA-256 verification and automatic partial cleanup.")
-                        .font(TextStyle::new(13.0, 400.0).lh(18.0))
-                        .color(p.theme.text_secondary)
-                        .wrap()
-                        .w_full(),
                 ),
         )
         .child(progress_box)
@@ -995,16 +956,9 @@ fn step_mic_and_test(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
             col()
                 .gap(4.0)
                 .child(
-                    text("Permissions & Quick Test")
+                    text("Quick test")
                         .font(TextStyle::new(21.0, 600.0).lh(26.0))
                         .color(p.theme.text),
-                )
-                .child(
-                    text("Confirm Windows captures your microphone cleanly and test the CapsLock shortcut before jumping in.")
-                        .font(TextStyle::new(13.0, 400.0).lh(18.0))
-                        .color(p.theme.text_secondary)
-                        .wrap()
-                        .w_full(),
                 ),
         )
         .child(mic_card)

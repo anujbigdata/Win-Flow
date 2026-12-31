@@ -10,7 +10,6 @@ pub(crate) mod radii {
     pub(crate) const MODAL_OUTER: f32 = 22.0;
     pub(crate) const CARD: f32 = 16.0;
     pub(crate) const PANEL: f32 = 12.0;
-    pub(crate) const CONTROL: f32 = 10.0;
     pub(crate) const BADGE: f32 = 8.0;
     pub(crate) const PILL: f32 = 999.0;
 }
@@ -121,21 +120,21 @@ impl WinFlowPalette {
             };
         }
 
-        // Deep slate-teal ink on light alabaster studio canvas; luminous aqua-teal in dark mode.
+        // Restrained studio monochrome accent on dark (#191919/#1F1F1F) & deep graphite on light.
         let accent = if dark {
-            oklch(0.75, 0.135, 186.0)
+            Color::srgb(0xE8E8EC)
         } else {
-            oklch(0.45, 0.115, 190.0)
+            Color::srgb(0x202024)
         };
         let accent_soft = if dark {
-            oklch(0.27, 0.055, 188.0).alpha(0.55)
+            Color::srgb(0x28282B)
         } else {
-            oklch(0.945, 0.025, 188.0)
+            Color::srgb(0xEEEEF0)
         };
         let accent_ring = if dark {
-            oklch(0.74, 0.145, 186.0)
+            Color::srgb(0x52525A)
         } else {
-            oklch(0.48, 0.135, 190.0)
+            Color::srgb(0x8E8E98)
         };
 
         let (
@@ -150,29 +149,61 @@ impl WinFlowPalette {
             scrim,
         ) = if dark {
             (
-                oklch(0.142, 0.008, 255.0),
-                oklch(0.118, 0.007, 255.0),
-                oklch(0.180, 0.009, 255.0),
-                oklch(0.215, 0.010, 255.0),
-                Color::WHITE.alpha(if a11y.increased_contrast { 0.18 } else { 0.085 }),
-                Color::WHITE.alpha(if a11y.increased_contrast { 0.34 } else { 0.15 }),
-                Color::WHITE,
-                oklch(0.14, 0.008, 255.0),
-                Color::BLACK.alpha(0.56),
+                Color::srgb(0x191919),
+                Color::srgb(0x191919),
+                Color::srgb(0x1F1F1F),
+                Color::srgb(0x262626),
+                Color::WHITE.alpha(if a11y.increased_contrast { 0.20 } else { 0.07 }),
+                Color::WHITE.alpha(if a11y.increased_contrast { 0.36 } else { 0.14 }),
+                Color::srgb(0xF2F2F2),
+                Color::srgb(0x191919),
+                Color::BLACK.alpha(0.60),
             )
         } else {
             (
-                oklch(0.978, 0.004, 95.0),
-                oklch(0.955, 0.005, 95.0),
-                Color::WHITE,
-                oklch(0.946, 0.006, 95.0),
-                Color::BLACK.alpha(if a11y.increased_contrast { 0.20 } else { 0.075 }),
-                Color::BLACK.alpha(if a11y.increased_contrast { 0.38 } else { 0.14 }),
-                oklch(0.18, 0.010, 255.0),
-                Color::WHITE,
+                Color::srgb(0xE8E5DF),
+                Color::srgb(0xDFDCD5),
+                Color::srgb(0xF1EFEA),
+                Color::srgb(0xDCD9D1),
+                Color::BLACK.alpha(if a11y.increased_contrast { 0.22 } else { 0.09 }),
+                Color::BLACK.alpha(if a11y.increased_contrast { 0.38 } else { 0.16 }),
+                Color::srgb(0x292825),
+                Color::srgb(0xF4F2ED),
                 Color::BLACK.alpha(0.32),
             )
         };
+
+        if dark {
+            theme.bg = canvas;
+            theme.card = surface;
+            theme.control_track = surface_subtle;
+            theme.control_off = Color::srgb(0x303034);
+            theme.card_border = hairline;
+            theme.separator = hairline;
+            theme.text = Color::srgb(0xF2F2F2);
+            theme.text_secondary = if a11y.increased_contrast {
+                Color::srgb(0xC8C8CE)
+            } else {
+                Color::srgb(0x8C8C92)
+            };
+            theme.hover = Color::WHITE.alpha(0.055);
+            theme.press = Color::WHITE.alpha(0.095);
+        } else {
+            theme.bg = canvas;
+            theme.card = surface;
+            theme.control_track = surface_subtle;
+            theme.control_off = Color::srgb(0xC9C6BC);
+            theme.card_border = hairline;
+            theme.separator = hairline;
+            theme.text = Color::srgb(0x222220);
+            theme.text_secondary = if a11y.increased_contrast {
+                Color::srgb(0x3A3935)
+            } else {
+                Color::srgb(0x63615B)
+            };
+            theme.hover = Color::BLACK.alpha(0.045);
+            theme.press = Color::BLACK.alpha(0.085);
+        }
 
         let success = if dark {
             oklch(0.74, 0.15, 154.0)
@@ -207,154 +238,106 @@ impl WinFlowPalette {
 
         let chart_scale = if dark {
             [
-                oklch(0.22, 0.010, 255.0),
-                oklch(0.35, 0.055, 186.0),
-                oklch(0.49, 0.085, 186.0),
-                oklch(0.63, 0.115, 186.0),
-                oklch(0.76, 0.135, 186.0),
+                Color::srgb(0x262626),
+                Color::srgb(0x224334),
+                Color::srgb(0x2B6B4F),
+                Color::srgb(0x32976A),
+                Color::srgb(0x3ECF8E),
             ]
         } else {
             [
-                oklch(0.93, 0.008, 95.0),
-                oklch(0.84, 0.045, 184.0),
-                oklch(0.71, 0.075, 186.0),
-                oklch(0.54, 0.095, 190.0),
-                oklch(0.39, 0.085, 194.0),
+                Color::srgb(0xDCD9D1),
+                Color::srgb(0x92C2A8),
+                Color::srgb(0x58A07A),
+                Color::srgb(0x2E7D57),
+                Color::srgb(0x1E5C3E),
             ]
         };
 
-        let sidebar_glass = if dark {
-            GlassSpec {
-                translucent_fill: oklch(0.118, 0.008, 255.0).alpha(0.86),
-                solid_fallback: sidebar_bg,
-                blur_sigma: 22.0,
-                rim_top: Color::WHITE.alpha(0.16),
-                rim_bottom: Color::WHITE.alpha(0.04),
-                sheen_top: Color::WHITE.alpha(0.035),
-                sheen_bottom: Color::TRANSPARENT,
-                inner_highlight: Color::WHITE.alpha(0.06),
-                ambient_y: 0.0,
-                ambient_blur: 0.0,
-                ambient_shadow: Color::TRANSPARENT,
-            }
-        } else {
-            GlassSpec {
-                translucent_fill: oklch(0.968, 0.004, 95.0).alpha(0.78),
-                solid_fallback: sidebar_bg,
-                blur_sigma: 22.0,
-                rim_top: Color::WHITE.alpha(0.75),
-                rim_bottom: Color::BLACK.alpha(0.06),
-                sheen_top: Color::WHITE.alpha(0.36),
-                sheen_bottom: Color::WHITE.alpha(0.04),
-                inner_highlight: Color::WHITE.alpha(0.55),
-                ambient_y: 0.0,
-                ambient_blur: 0.0,
-                ambient_shadow: Color::TRANSPARENT,
-            }
+        let sidebar_glass = GlassSpec {
+            translucent_fill: sidebar_bg.alpha(if dark { 0.94 } else { 0.95 }),
+            solid_fallback: sidebar_bg,
+            blur_sigma: 0.0,
+            rim_top: Color::TRANSPARENT,
+            rim_bottom: Color::TRANSPARENT,
+            sheen_top: Color::TRANSPARENT,
+            sheen_bottom: Color::TRANSPARENT,
+            inner_highlight: Color::TRANSPARENT,
+            ambient_y: 0.0,
+            ambient_blur: 0.0,
+            ambient_shadow: Color::TRANSPARENT,
         };
 
-        let toolbar_glass = if dark {
-            GlassSpec {
-                translucent_fill: oklch(0.20, 0.011, 255.0).alpha(0.72),
-                solid_fallback: surface,
-                blur_sigma: 16.0,
-                rim_top: Color::WHITE.alpha(0.20),
-                rim_bottom: Color::WHITE.alpha(0.05),
-                sheen_top: Color::WHITE.alpha(0.06),
-                sheen_bottom: Color::TRANSPARENT,
-                inner_highlight: Color::WHITE.alpha(0.09),
-                ambient_y: 4.0,
-                ambient_blur: 14.0,
-                ambient_shadow: Color::BLACK.alpha(0.28),
-            }
-        } else {
-            GlassSpec {
-                translucent_fill: Color::WHITE.alpha(0.78),
-                solid_fallback: surface,
-                blur_sigma: 16.0,
-                rim_top: Color::WHITE.alpha(0.92),
-                rim_bottom: Color::BLACK.alpha(0.07),
-                sheen_top: Color::WHITE.alpha(0.55),
-                sheen_bottom: Color::WHITE.alpha(0.08),
-                inner_highlight: Color::WHITE.alpha(0.85),
-                ambient_y: 4.0,
-                ambient_blur: 14.0,
-                ambient_shadow: Color::BLACK.alpha(0.07),
-            }
+        let toolbar_glass = GlassSpec {
+            translucent_fill: surface,
+            solid_fallback: surface,
+            blur_sigma: 0.0,
+            rim_top: hairline,
+            rim_bottom: hairline,
+            sheen_top: Color::TRANSPARENT,
+            sheen_bottom: Color::TRANSPARENT,
+            inner_highlight: Color::TRANSPARENT,
+            ambient_y: 0.0,
+            ambient_blur: 0.0,
+            ambient_shadow: Color::TRANSPARENT,
         };
 
         let modal_glass = if dark {
             GlassSpec {
-                translucent_fill: oklch(0.185, 0.010, 255.0).alpha(0.86),
+                translucent_fill: Color::srgb(0x1F1F1F).alpha(0.96),
                 solid_fallback: surface,
-                blur_sigma: 24.0,
-                rim_top: Color::WHITE.alpha(0.24),
-                rim_bottom: Color::WHITE.alpha(0.06),
-                sheen_top: Color::WHITE.alpha(0.07),
+                blur_sigma: 22.0,
+                rim_top: Color::WHITE.alpha(0.14),
+                rim_bottom: Color::WHITE.alpha(0.05),
+                sheen_top: Color::WHITE.alpha(0.03),
                 sheen_bottom: Color::TRANSPARENT,
-                inner_highlight: Color::WHITE.alpha(0.12),
+                inner_highlight: Color::WHITE.alpha(0.07),
                 ambient_y: 16.0,
                 ambient_blur: 40.0,
-                ambient_shadow: Color::BLACK.alpha(0.48),
+                ambient_shadow: Color::BLACK.alpha(0.54),
             }
         } else {
             GlassSpec {
-                translucent_fill: Color::WHITE.alpha(0.88),
+                translucent_fill: surface.alpha(0.97),
                 solid_fallback: surface,
-                blur_sigma: 24.0,
-                rim_top: Color::WHITE.alpha(0.96),
-                rim_bottom: Color::BLACK.alpha(0.09),
-                sheen_top: Color::WHITE.alpha(0.65),
-                sheen_bottom: Color::WHITE.alpha(0.10),
-                inner_highlight: Color::WHITE.alpha(0.92),
-                ambient_y: 16.0,
-                ambient_blur: 36.0,
+                blur_sigma: 20.0,
+                rim_top: Color::WHITE.alpha(0.60),
+                rim_bottom: Color::BLACK.alpha(0.10),
+                sheen_top: Color::WHITE.alpha(0.18),
+                sheen_bottom: Color::TRANSPARENT,
+                inner_highlight: Color::WHITE.alpha(0.45),
+                ambient_y: 14.0,
+                ambient_blur: 32.0,
                 ambient_shadow: Color::BLACK.alpha(0.14),
             }
         };
 
-        let elevated_glass = if dark {
-            GlassSpec {
-                translucent_fill: surface.alpha(0.86),
-                solid_fallback: surface,
-                blur_sigma: 12.0,
-                rim_top: Color::WHITE.alpha(0.14),
-                rim_bottom: Color::WHITE.alpha(0.04),
-                sheen_top: Color::WHITE.alpha(0.03),
-                sheen_bottom: Color::TRANSPARENT,
-                inner_highlight: Color::WHITE.alpha(0.06),
-                ambient_y: 3.0,
-                ambient_blur: 10.0,
-                ambient_shadow: Color::BLACK.alpha(0.22),
-            }
-        } else {
-            GlassSpec {
-                translucent_fill: Color::WHITE.alpha(0.88),
-                solid_fallback: surface,
-                blur_sigma: 12.0,
-                rim_top: Color::WHITE.alpha(0.90),
-                rim_bottom: Color::BLACK.alpha(0.06),
-                sheen_top: Color::WHITE.alpha(0.40),
-                sheen_bottom: Color::WHITE.alpha(0.04),
-                inner_highlight: Color::WHITE.alpha(0.80),
-                ambient_y: 2.0,
-                ambient_blur: 10.0,
-                ambient_shadow: Color::BLACK.alpha(0.05),
-            }
+        let elevated_glass = GlassSpec {
+            translucent_fill: surface,
+            solid_fallback: surface,
+            blur_sigma: 0.0,
+            rim_top: hairline,
+            rim_bottom: hairline,
+            sheen_top: Color::TRANSPARENT,
+            sheen_bottom: Color::TRANSPARENT,
+            inner_highlight: Color::TRANSPARENT,
+            ambient_y: 0.0,
+            ambient_blur: 0.0,
+            ambient_shadow: Color::TRANSPARENT,
         };
 
         let hud_pill_glass = GlassSpec {
-            translucent_fill: oklch(0.105, 0.010, 255.0).alpha(0.86),
-            solid_fallback: oklch(0.115, 0.010, 255.0),
+            translucent_fill: Color::srgb(0x191919).alpha(0.90),
+            solid_fallback: Color::srgb(0x191919),
             blur_sigma: 20.0,
-            rim_top: Color::WHITE.alpha(0.26),
-            rim_bottom: Color::WHITE.alpha(0.07),
-            sheen_top: Color::WHITE.alpha(0.09),
+            rim_top: Color::WHITE.alpha(0.22),
+            rim_bottom: Color::WHITE.alpha(0.06),
+            sheen_top: Color::WHITE.alpha(0.07),
             sheen_bottom: Color::TRANSPARENT,
-            inner_highlight: Color::WHITE.alpha(0.14),
+            inner_highlight: Color::WHITE.alpha(0.11),
             ambient_y: 8.0,
             ambient_blur: 22.0,
-            ambient_shadow: Color::BLACK.alpha(0.42),
+            ambient_shadow: Color::BLACK.alpha(0.45),
         };
 
         Self {
@@ -409,13 +392,58 @@ impl WinFlowPalette {
     }
 }
 
-/// Builds a `rune-kit` token set calibrated for Win-Flow's Liquid Glass theme and a11y flags.
+/// Builds a `rune-kit` token set calibrated for dark (#191919/#1F1F1F) or warm stone paper (#E8E5DF/#F1EFEA).
 pub(crate) fn app_kit_for(p: &WinFlowPalette) -> Kit {
     let mut kit = Kit::neutral(p.a11y.dark);
-    kit.c.bg_accent = p.accent;
+    kit.c.page = p.canvas;
+    kit.c.bg_deep = p.canvas;
+    kit.c.layer_01 = p.canvas;
+    kit.c.bg_base = p.surface;
+    kit.c.bg_button_neutral = p.surface_subtle;
+    kit.c.surface_raised = p.surface;
+    kit.c.surface_raised_base = p.surface;
+    kit.c.layer_02 = p.surface_subtle;
+    kit.c.surface_base = p.surface_subtle;
+    kit.c.surface_weak = p.surface_subtle;
+    kit.c.surface_hover = p.theme.hover;
+    kit.c.surface_raised_hover = p.theme.hover;
+    kit.c.hover = p.theme.hover;
+    kit.c.pressed = p.theme.press;
+    kit.c.text_base = p.theme.text;
+    kit.c.text_strong = p.theme.text;
+    kit.c.text_muted = p.theme.text_secondary;
+    kit.c.text_weak = p.theme.text_secondary;
+    kit.c.icon_base = p.theme.text;
+    kit.c.icon_muted = p.theme.text_secondary;
+    kit.c.std_icon = p.theme.text_secondary;
+    kit.c.std_icon_strong = p.theme.text;
+    kit.c.border_base = p.hairline;
+    kit.c.border_muted = p.hairline;
+    kit.c.border_weak = p.hairline;
+    kit.c.std_border = p.hairline;
+    kit.c.border_strong = p.hairline_strong;
+    kit.c.text_accent = p.accent;
+    kit.c.icon_accent = p.accent;
     kit.c.border_focus = p.accent_ring;
-    if !p.a11y.dark {
-        kit.c.layer_04 = oklch(0.865, 0.007, 95.0);
+    kit.c.border_active = p.accent_ring;
+
+    if p.a11y.dark {
+        kit.c.layer_03 = Color::srgb(0x2E2E32);
+        kit.c.layer_04 = Color::srgb(0x3C3C42);
+        kit.c.bg_accent = p.success;
+    } else {
+        kit.c.bg_button_neutral = p.surface;
+        kit.c.layer_03 = Color::srgb(0xD0CDC4);
+        kit.c.layer_04 = Color::srgb(0xC3C0B6);
+        kit.c.bg_accent = Color::srgb(0x237A52);
+        kit.c.knob = Color::srgb(0xF6F4EF);
+        kit.c.knob_on = Color::srgb(0xF6F4EF);
+        kit.c.submit_fg = p.cta_fg;
+        kit.c.submit_icon = p.cta_fg;
+        kit.c.text_contrast = p.cta_fg;
+        kit.c.icon_contrast = p.cta_fg;
+        kit.c.bg_contrast = p.cta_bg;
+        kit.c.bg_inverse = p.cta_bg;
     }
     kit
 }

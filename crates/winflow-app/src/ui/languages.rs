@@ -31,23 +31,23 @@ const THREE_LANGUAGES: [ThreeLangSpec; 3] = [
     ThreeLangSpec {
         mode: LanguageMode::English,
         title: "English",
-        native_subtitle: "English",
-        model_tag: "en-ru-uk · ~33.4 MiB",
-        summary: "Pure English + EOU punctuation",
+        native_subtitle: "Global",
+        model_tag: "en-ru-uk · 33.4 MB",
+        summary: "Pure English + EOU",
     },
     ThreeLangSpec {
         mode: LanguageMode::Hindi,
         title: "Hindi",
-        native_subtitle: "हिन्दी · Devanagari",
-        model_tag: "hi-mr-ur · ~31.8 MiB",
-        summary: "Pure Devanagari script (।)",
+        native_subtitle: "हिन्दी",
+        model_tag: "hi-mr-ur · 31.8 MB",
+        summary: "Devanagari script (।)",
     },
     ThreeLangSpec {
         mode: LanguageMode::Hinglish,
         title: "Hinglish",
-        native_subtitle: "Hinglish · Mixed",
+        native_subtitle: "Mixed",
         model_tag: "hi-mr-ur · Shared",
-        summary: "Mixed Hindi + inline English",
+        summary: "Hindi + inline English",
     },
 ];
 
@@ -72,18 +72,10 @@ pub(crate) fn build_manage_languages_modal(
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .gap(3.0)
                 .child(
                     text("Languages")
                         .font(TextStyle::new(20.0, 600.0).lh(25.0))
                         .color(p.theme.text),
-                )
-                .child(
-                    text("Select from Win-Flow's 3 offline languages — Auto mode activates all 3.")
-                        .font(TextStyle::new(12.5, 400.0).lh(17.0))
-                        .color(p.theme.text_secondary)
-                        .wrap()
-                        .w_full(),
                 ),
         )
         .child(
@@ -208,8 +200,7 @@ pub(crate) fn build_manage_languages_modal(
                     .child(
                         text(format!("{} ({})", spec.title, spec.native_subtitle))
                             .font(TextStyle::new(12.5, 500.0).lh(16.0))
-                            .color(p.theme.text)
-                            .truncate(),
+                            .color(p.theme.text),
                     )
                     .child(
                         el().role("button")
@@ -237,19 +228,15 @@ pub(crate) fn build_manage_languages_modal(
         }
     }
 
-    selected_col = selected_col
-        .child(hairline(p, "modal-sel-sep"))
-        .child(
-            text(if is_auto {
-                "Auto Mode routes English turns to en-ru-uk and Hindi or Hinglish speech to hi-mr-ur."
-            } else {
-                "Single manual lock disables cross-language routing and keeps one engine active."
-            })
-            .font(TextStyle::new(11.5, 400.0).lh(15.5))
-            .color(p.theme.text_secondary)
-            .wrap()
-            .w_full(),
-        );
+    selected_col = selected_col.child(hairline(p, "modal-sel-sep")).child(
+        text(if is_auto {
+            "Auto routing active"
+        } else {
+            "Single language locked"
+        })
+        .font(TextStyle::new(11.5, 400.0).lh(15.5))
+        .color(p.theme.text_secondary),
+    );
 
     let footer = row()
         .key("lang-modal-footer")
@@ -346,8 +333,7 @@ fn modal_lang_card(
         .child(
             text(spec.model_tag)
                 .font(TextStyle::new(11.0, 400.0).lh(14.0))
-                .color(p.theme.text_secondary)
-                .truncate(),
+                .color(p.theme.text_secondary),
         )
 }
 
@@ -424,8 +410,8 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
         .child(setting_row(
             p,
             "hinglish-script-row",
-            "Hindi / Hinglish script",
-            "Devanagari + English mixes scripts naturally; Romanized Latin converts Devanagari into Latin.",
+            "Hinglish script",
+            "",
             script_control,
         ))
         .child(hairline(p, "sep-lang-1"))
@@ -433,8 +419,8 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
             p,
             kit,
             "auto-lid-switch",
-            "Smart English routing (TinyLID)",
-            "Routes pure English turns to en-ru-uk and Hindi or Hinglish speech to hi-mr-ur.",
+            "Smart English routing",
+            "",
             s.snapshot.settings.auto_lid_in_hinglish,
             |s| s.update_settings(|cfg| cfg.auto_lid_in_hinglish = !cfg.auto_lid_in_hinglish),
         ))
@@ -444,7 +430,7 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
             kit,
             "low-ram-switch",
             "Low RAM mode",
-            "Unloads inactive model packs between sessions when using a single manual language.",
+            "",
             s.snapshot.settings.low_ram_mode,
             |s| s.update_settings(|cfg| cfg.low_ram_mode = !cfg.low_ram_mode),
         ));
@@ -605,28 +591,24 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
         .py(28.0)
         .child(
             page_column("languages-col")
-                .child(page_header(
-                    p,
-                    "Languages",
-                    "Win-Flow focuses strictly on English, Hindi, and Hinglish using 5 selective TinyASR files.",
-                ))
+                .child(page_header(p, "Languages", ""))
                 .child(auto_card)
                 .child(
                     col()
                         .gap(space::S2)
-                        .child(section_kicker(p, "Manual Single-Language Override"))
+                        .child(section_kicker(p, "Manual Override"))
                         .child(manual_cards),
                 )
                 .child(
                     col()
                         .gap(space::S2)
-                        .child(section_kicker(p, "Transcription Behavior"))
+                        .child(section_kicker(p, "Behavior"))
                         .child(behavior_card),
                 )
                 .child(
                     col()
                         .gap(space::S2)
-                        .child(section_kicker(p, "Selective Offline Models"))
+                        .child(section_kicker(p, "Models"))
                         .child(models_card),
                 ),
         )
@@ -688,7 +670,7 @@ fn auto_language_card(p: &WinFlowPalette, selected: bool) -> El {
                         .center_y()
                         .child(radio_dot(p, selected))
                         .child(
-                            text("Auto Mode — English, Hindi & Hinglish")
+                            text("Auto Mode")
                                 .font(TextStyle::new(14.5, 600.0).lh(20.0))
                                 .color(p.theme.text),
                         ),
@@ -696,11 +678,9 @@ fn auto_language_card(p: &WinFlowPalette, selected: bool) -> El {
                 .child(status_meta),
         )
         .child(
-            text("Speak any of the three languages — or switch mid-sentence. Silero VAD + TinyLID route English to en-ru-uk and Hindi or Hinglish to hi-mr-ur.")
+            text("English, Hindi & Hinglish active together")
                 .font(TextStyle::new(12.5, 400.0).lh(17.0))
-                .color(p.theme.text_secondary)
-                .wrap()
-                .w_full(),
+                .color(p.theme.text_secondary),
         )
 }
 

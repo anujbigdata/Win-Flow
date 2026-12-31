@@ -8,7 +8,7 @@ use rune::{
     icon, row, text,
 };
 use rune_kit::shell::{Sidebar, SidebarRow};
-use rune_kit::{Button, ButtonVariant, Card, ControlSize, Keybind, KeybindVariant, Kit};
+use rune_kit::{Button, ButtonVariant, Card, ControlSize, Kit};
 use winflow_asr::ModelsLoadState;
 use winflow_core::{
     AppSettings, DeliveryOutcome, DurationMs, HistoryStore, LanguageMode, TranscriptEntry,
@@ -337,7 +337,7 @@ pub(crate) fn dashboard_view(s: &DashboardState, cx: &mut Cx<DashboardState>) ->
 
     let live_gpu = cx.gpu_adapter_info().map(GpuDeviceSummary::from_info);
 
-    let sidebar_panel = build_sidebar(s, &p, &kit, live_gpu.as_ref());
+    let sidebar_panel = build_sidebar(s, &p, &kit);
     let content_pane = build_content_pane(s, &p, &kit, live_gpu.as_ref());
 
     let mut shell = row()
@@ -362,12 +362,7 @@ pub(crate) fn dashboard_view(s: &DashboardState, cx: &mut Cx<DashboardState>) ->
     shell
 }
 
-fn build_sidebar(
-    s: &DashboardState,
-    p: &WinFlowPalette,
-    kit: &Kit,
-    live_gpu: Option<&GpuDeviceSummary>,
-) -> El {
+fn build_sidebar(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
     let compact = s.sidebar_collapsed;
 
     let brand_header = if compact {
@@ -407,18 +402,9 @@ fn build_sidebar(
                             .child(icon(&ICON_WAVE, 15.0).color(p.accent)),
                     )
                     .child(
-                        col()
-                            .gap(1.0)
-                            .child(
-                                text("Win-Flow")
-                                    .font(TextStyle::new(14.5, 600.0).lh(18.0))
-                                    .color(p.theme.text),
-                            )
-                            .child(
-                                text("Offline voice engine")
-                                    .font(TextStyle::new(11.0, 400.0).lh(14.0))
-                                    .color(p.theme.text_secondary),
-                            ),
+                        text("Win-Flow")
+                            .font(TextStyle::new(14.5, 600.0).lh(18.0))
+                            .color(p.theme.text),
                     ),
             )
             .child(
@@ -473,7 +459,7 @@ fn build_sidebar(
         sb = sb.child(row_el);
     }
 
-    sb = sb.footer(build_sidebar_dock(s, p, kit, live_gpu, compact));
+    sb = sb.footer(build_sidebar_dock(s, p, kit, compact));
 
     let sidebar_box = el()
         .key("sidebar-pane")
@@ -483,21 +469,15 @@ fn build_sidebar(
     apply_window_glass_material(sidebar_box, p, SystemMaterial::Sidebar, GlassTier::Sidebar)
 }
 
-fn build_sidebar_dock(
-    s: &DashboardState,
-    p: &WinFlowPalette,
-    kit: &Kit,
-    live_gpu: Option<&GpuDeviceSummary>,
-    compact: bool,
-) -> El {
+fn build_sidebar_dock(s: &DashboardState, p: &WinFlowPalette, kit: &Kit, compact: bool) -> El {
     let (dot_color, status_text) = if s.snapshot.is_listening {
-        (p.recording_dot, "Listening...")
+        (p.recording_dot, "Listening")
     } else {
         match &s.snapshot.models_state {
-            ModelsLoadState::Ready { .. } => (p.success, "Offline ready"),
-            ModelsLoadState::Loading => (p.accent, "Loading ASR..."),
-            ModelsLoadState::Missing { .. } => (p.warning, "Models missing"),
-            ModelsLoadState::Error(_) => (p.danger, "Model error"),
+            ModelsLoadState::Ready { .. } => (p.success, "Ready"),
+            ModelsLoadState::Loading => (p.accent, "Loading"),
+            ModelsLoadState::Missing { .. } => (p.warning, "Setup needed"),
+            ModelsLoadState::Error(_) => (p.danger, "Error"),
         }
     };
 
@@ -507,7 +487,7 @@ fn build_sidebar_dock(
             .w_full()
             .items_center()
             .gap(10.0)
-            .child(el().size(8.0, 8.0).radius(4.0).fill(dot_color))
+            .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
             .child(
                 el().role("button")
                     .label(if s.snapshot.is_listening {
@@ -517,7 +497,7 @@ fn build_sidebar_dock(
                     })
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .size(38.0, 38.0)
+                    .size(36.0, 36.0)
                     .radius(radii::PILL)
                     .center()
                     .fill(if s.snapshot.is_listening {
@@ -531,9 +511,9 @@ fn build_sidebar_dock(
     }
 
     let trigger_btn = Button::new(if s.snapshot.is_listening {
-        "Stop Dictation"
+        "Stop"
     } else {
-        "Start Dictation"
+        "Dictate"
     })
     .variant(if s.snapshot.is_listening {
         ButtonVariant::Danger
@@ -545,16 +525,7 @@ fn build_sidebar_dock(
     .build(kit)
     .w_full();
 
-    let gpu_caption = live_gpu
-        .map(|g| format!("{} · {}", short_gpu_name(&g.name), g.class_label()))
-        .or_else(|| {
-            s.snapshot
-                .detected_gpus
-                .first()
-                .map(|g| format!("{} · {}", short_gpu_name(&g.name), g.class_label()))
-        });
-
-    let mut dock = col()
+    col()
         .key("sidebar-status-dock")
         .w_full()
         .gap(10.0)
@@ -577,37 +548,17 @@ fn build_sidebar_dock(
                         .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
                         .child(
                             text(status_text)
-                                .font(TextStyle::new(11.5, 500.0).lh(14.0))
+                                .font(TextStyle::new(12.0, 500.0).lh(15.0))
                                 .color(p.theme.text),
                         ),
                 )
                 .child(
-                    Keybind::new(&["Caps"])
-                        .variant(KeybindVariant::Neutral)
-                        .keep_case()
-                        .build(kit),
+                    text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .font(TextStyle::new(11.0, 400.0).lh(14.0))
+                        .color(p.theme.text_secondary),
                 ),
         )
-        .child(trigger_btn);
-
-    let footer_caption = match gpu_caption {
-        Some(gpu_line) => format!("v{} · {gpu_line}", env!("CARGO_PKG_VERSION")),
-        None => format!("Win-Flow v{}", env!("CARGO_PKG_VERSION")),
-    };
-    dock = dock.child(
-        text(footer_caption)
-            .font(TextStyle::new(11.0, 400.0).lh(14.0))
-            .color(p.theme.text_secondary)
-            .truncate(),
-    );
-
-    dock
-}
-
-fn short_gpu_name(full: &str) -> &str {
-    full.strip_prefix("NVIDIA GeForce ")
-        .or_else(|| full.strip_prefix("AMD Radeon(TM) "))
-        .unwrap_or(full)
+        .child(trigger_btn)
 }
 
 fn build_content_pane(
@@ -617,22 +568,17 @@ fn build_content_pane(
     live_gpu: Option<&GpuDeviceSummary>,
 ) -> El {
     let lang_label = match s.snapshot.settings.language {
-        LanguageMode::Auto => "Auto · EN + HI + Hinglish".to_owned(),
+        LanguageMode::Auto => "Auto".to_owned(),
         other => other.display_name().to_owned(),
     };
 
     let top_strip = row()
         .key("top-utility-strip")
         .w_full()
-        .h(48.0)
+        .h(44.0)
         .px(space::S6)
         .center_y()
-        .justify_between()
-        .child(
-            text(s.snapshot.settings.caps_lock_mode.display_name())
-                .font(TextStyle::new(11.5, 400.0).lh(15.0))
-                .color(p.theme.text_secondary),
-        )
+        .justify_end()
         .child(
             row()
                 .role("button")
@@ -643,7 +589,7 @@ fn build_content_pane(
                 .continuous_corners()
                 .hover(p.theme.hover)
                 .on_press(|s: &mut DashboardState| s.languages_modal_open = true)
-                .child(status_pill(p.accent, lang_label, p.surface_subtle, p.theme.text)),
+                .child(status_pill(p.success, lang_label, p.surface_subtle, p.theme.text)),
         );
 
     let mut page_area = col().key("page-host").w_full().grow(1.0).min_h(0.0);

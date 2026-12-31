@@ -103,23 +103,23 @@ pub(crate) fn page_column(key: &'static str) -> El {
     col().key(key).w_full().max_w(840.0).gap(24.0)
 }
 
-/// Editorial page header: refined display title and single muted subtitle line.
+/// Editorial page header: clean display title and optional concise subtitle.
 pub(crate) fn page_header(p: &WinFlowPalette, title: &str, subtitle: &str) -> El {
-    col()
-        .key("page-header")
-        .gap(4.0)
-        .child(
-            text(title.to_owned())
-                .font(TextStyle::new(23.0, 600.0).lh(29.0))
-                .color(p.theme.text),
-        )
-        .child(
+    let mut col_el = col().key("page-header").gap(4.0).child(
+        text(title.to_owned())
+            .font(TextStyle::new(22.0, 600.0).lh(28.0))
+            .color(p.theme.text),
+    );
+    if !subtitle.trim().is_empty() {
+        col_el = col_el.child(
             text(subtitle.to_owned())
                 .font(TextStyle::new(13.0, 400.0).lh(18.0))
                 .color(p.theme.text_secondary)
                 .wrap()
                 .w_full(),
-        )
+        );
+    }
+    col_el
 }
 
 /// High-contrast crisp content card keeping primary text legible against any backdrop.

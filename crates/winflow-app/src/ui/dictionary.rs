@@ -27,7 +27,7 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
         .center_y()
         .child(
             TextInput::new(&s.dict_spoken)
-                .placeholder("Spoken phrase (e.g. tiny asr)")
+                .placeholder("Spoken")
                 .width(None)
                 .on_edit(|s: &mut DashboardState| &mut s.dict_spoken)
                 .build(kit)
@@ -36,7 +36,7 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
         )
         .child(
             TextInput::new(&s.dict_written)
-                .placeholder("Preferred spelling (e.g. TinyASR)")
+                .placeholder("Replacement")
                 .width(None)
                 .on_edit(|s: &mut DashboardState| &mut s.dict_written)
                 .on_submit(|s: &mut DashboardState, _| submit_vocab(s))
@@ -45,7 +45,7 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
                 .min_w(0.0),
         )
         .child(
-            Button::new("Add Word")
+            Button::new("Add")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .on_press(submit_vocab)
@@ -57,11 +57,9 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
     if s.snapshot.dictionary.entries.is_empty() {
         vocab_card = vocab_card.child(hairline(p, "vocab-empty-sep")).child(
             row().w_full().py(12.0).child(
-                text("No custom words yet. Added spellings boost TinyASR context biasing and enforce exact casing.")
+                text("No custom spellings")
                     .font(TextStyle::new(12.5, 400.0).lh(17.0))
-                    .color(p.theme.text_secondary)
-                    .wrap()
-                    .w_full(),
+                    .color(p.theme.text_secondary),
             ),
         );
     } else {
@@ -137,7 +135,7 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
         .center_y()
         .child(
             TextInput::new(&s.snippet_trigger)
-                .placeholder("Spoken trigger (e.g. my email)")
+                .placeholder("Trigger")
                 .width(None)
                 .on_edit(|s: &mut DashboardState| &mut s.snippet_trigger)
                 .build(kit)
@@ -146,7 +144,7 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
         )
         .child(
             TextInput::new(&s.snippet_expansion)
-                .placeholder("Expanded template text")
+                .placeholder("Expanded text")
                 .width(None)
                 .on_edit(|s: &mut DashboardState| &mut s.snippet_expansion)
                 .on_submit(|s: &mut DashboardState, _| submit_snippet(s))
@@ -155,7 +153,7 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
                 .min_w(0.0),
         )
         .child(
-            Button::new("Add Snippet")
+            Button::new("Add")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .on_press(submit_snippet)
@@ -167,11 +165,9 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
     if s.snapshot.dictionary.snippets.is_empty() {
         snippets_card = snippets_card.child(hairline(p, "snip-empty-sep")).child(
             row().w_full().py(12.0).child(
-                text("Say a trigger phrase alone — like \"my calendar link\" — to expand it into your full template.")
+                text("No snippets")
                     .font(TextStyle::new(12.5, 400.0).lh(17.0))
-                    .color(p.theme.text_secondary)
-                    .wrap()
-                    .w_full(),
+                    .color(p.theme.text_secondary),
             ),
         );
     } else {
@@ -242,21 +238,17 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
         .py(28.0)
         .child(
             page_column("dictionary-col")
-                .child(page_header(
-                    p,
-                    "Dictionary",
-                    "Teach Win-Flow your domain terms, names, and instant voice expansions.",
-                ))
+                .child(page_header(p, "Dictionary", ""))
                 .child(
                     col()
                         .gap(space::S2)
-                        .child(section_header_row(p, &ICON_BOOK, "Personal Vocabulary", vocab_count))
+                        .child(section_header_row(p, &ICON_BOOK, "Vocabulary", vocab_count))
                         .child(vocab_card),
                 )
                 .child(
                     col()
                         .gap(space::S2)
-                        .child(section_header_row(p, &ICON_SCISSORS, "Voice Snippets", snippet_count))
+                        .child(section_header_row(p, &ICON_SCISSORS, "Snippets", snippet_count))
                         .child(snippets_card),
                 ),
         )
