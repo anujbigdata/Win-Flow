@@ -140,3 +140,12 @@
 ## Next Resume Step
 
 Option C2 (`~16.5 MB` idle daemon RAM) and the full 38-pack TinyASR multi-language catalog are implemented and verified. Ready to release/publish when requested, after optional live-microphone QA across extra downloaded languages and interactive Win32 layered HUD click tests.
+
+
+---
+
+## v0.1.5 — Windows Taskbar Icon & AppUserModelID Fix
+- **Root Cause:** `--ui-child` and daemon processes did not bind `AppUserModelID` (`com.winflow.app`), `winflow-app` called `rune::set_app_icon(...)` after `App::new_with(...)` (setting `WM_SETICON` only, leaving `GCLP_HICON` / `GCLP_HICONSM` as `0`), and `rune::set_app_icon_resource(1)` was not used.
+- **Fix:**
+  - Added `crates/winflow-win32/src/window_icon.rs` (`set_process_app_user_model_id("com.winflow.app")` via `SetCurrentProcessExplicitAppUserModelID` and `apply_process_window_icons(1)` stamping `GCLP_HICON`, `GCLP_HICONSM`, `WM_SETICON(ICON_BIG)`, and `WM_SETICON(ICON_SMALL)` from the embedded PE `winflow.ico` resource on visible unowned top-level windows).
+  - Updated `crates/winflow-app/src/main.rs` to bind `com.winflow.app` at startup, call `rune::set_app_icon_resource(1)` before `App::new_with(...)`, and apply PE class/window icons on `--ui-child` window creation.

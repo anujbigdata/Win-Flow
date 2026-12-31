@@ -28,6 +28,8 @@ pub mod inject;
 pub mod memory;
 #[cfg(target_os = "windows")]
 pub mod pipe;
+#[cfg(target_os = "windows")]
+pub mod window_icon;
 
 use winflow_core::CapsLockMode;
 

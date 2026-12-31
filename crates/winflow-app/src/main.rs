@@ -231,6 +231,7 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     {
+        let _ = winflow_win32::window_icon::set_process_app_user_model_id("com.winflow.app");
         handle_windows_update_apply_flags();
         handle_windows_installer_flags();
     }
@@ -274,6 +275,9 @@ fn run_headless_rune() {
         on_key: Some(dashboard_on_key),
         ..AppSpec::without_init("Win-Flow", (960.0, 660.0), dashboard_view)
     };
+
+    #[cfg(target_os = "windows")]
+    rune::set_app_icon_resource(1);
 
     let mut app = App::new_with(spec, move || DashboardState::new(dash_bridge, dash_snap))
         .transparent(true)
@@ -344,9 +348,18 @@ fn run_windows_ui_child() {
         ..AppSpec::without_init("Win-Flow", (960.0, 660.0), dashboard_view)
     };
 
+    rune::set_app_icon_resource(1);
     let app = App::new_with(spec, move || DashboardState::new(dash_bridge, initial_snap))
         .transparent(true);
-    let _ = rune::set_app_icon(include_bytes!("../assets/notification-icon.png"));
+
+    std::thread::spawn(|| {
+        for _ in 0..60 {
+            if winflow_win32::window_icon::apply_process_window_icons(1) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
 
     let ev_pump = ipc_client.and_then(|c| {
         crate::ipc::spawn_ui_event_pump(c.ev_stream, app.handle(), bridge.clone(), local_gpus)
@@ -448,6 +461,9 @@ fn run_single_process_rune() {
         on_key: Some(dashboard_on_key),
         ..AppSpec::without_init("Win-Flow", (960.0, 660.0), dashboard_view)
     };
+
+    #[cfg(target_os = "windows")]
+    rune::set_app_icon_resource(1);
 
     let mut app = App::new_with(spec, move || DashboardState::new(dash_bridge, dash_snap))
         .transparent(true)
