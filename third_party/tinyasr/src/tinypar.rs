@@ -47,7 +47,7 @@ struct Layer {
 /// Loaded tinypar model (read-only; shared across sessions / files on `Models`).
 /// Embeddings stay packed in q4g64 (~288 KB, L2-resident); all 18 Linear layers use
 /// `kernels::Packed` + `kernels::gemm_into` (AVX-512 / AVX2 / NEON / WASM SIMD128).
-pub(crate) struct TinyPar {
+pub struct TinyPar {
     lang_list: Vec<String>,
     pub(crate) tau_pp: f32,
     pub(crate) tau_nl: f32,

@@ -7,11 +7,13 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch, TextInput,
 };
 use winflow_asr::ModelsLoadState;
+use winflow_asr::catalog_all::{ALL_CATALOG_LANGUAGES, CatalogLanguage, LanguageGroup, catalog_language_by_code, pack_by_id};
 use winflow_core::{HinglishScript, LanguageMode};
 
 use crate::bridge::{AppCommand, ModelFileStatus};
 use crate::theme::{
-    ICON_CHECK, ICON_CLOSE, ICON_DOWNLOAD, ICON_MINUS, ICON_SEARCH, WinFlowPalette, radii,
+    ICON_CHECK, ICON_CLOSE, ICON_DOWNLOAD, ICON_MINUS, ICON_SEARCH, ICON_TRASH, WinFlowPalette,
+    radii,
 };
 use crate::ui::dashboard::DashboardState;
 use crate::ui::widgets::{
@@ -118,44 +120,71 @@ pub(crate) fn build_manage_languages_modal(
 
     let search_input = TextInput::new(&s.language_search)
         .leading_icon(&ICON_SEARCH)
-        .placeholder("Filter English, Hindi, or Hinglish...")
+        .placeholder("Search 70+ languages (English, Hindi, Tamil, French...)")
         .clear_button()
         .width(None)
         .on_edit(|s: &mut DashboardState| &mut s.language_search)
         .build(kit);
 
-    let mut cards_grid = row().key("lang-modal-3-grid").w_full().gap(10.0);
+    let show_catalog = s.show_all_languages || !q.is_empty();
     let mut visible_count = 0usize;
-    for spec in &THREE_LANGUAGES {
-        if !q.is_empty()
-            && !spec.title.to_lowercase().contains(&q)
-            && !spec.native_subtitle.to_lowercase().contains(&q)
-            && !spec.summary.to_lowercase().contains(&q)
-        {
-            continue;
+    let main_picker = if !show_catalog {
+        let mut cards_grid = row().key("lang-modal-3-grid").w_full().gap(10.0);
+        for spec in &THREE_LANGUAGES {
+            visible_count += 1;
+            let card_selected = is_auto && active_extra_none(s) || active == spec.mode;
+            cards_grid = cards_grid.child(modal_lang_card(p, spec, card_selected, is_auto));
         }
-        visible_count += 1;
-        let card_selected = is_auto || active == spec.mode;
-        cards_grid = cards_grid.child(modal_lang_card(p, spec, card_selected, is_auto));
-    }
+        cards_grid
+    } else {
+        build_modal_catalog_grid(s, p, kit, &q, &mut visible_count)
+    };
+
+    let explore_toggle = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(
+            text(if show_catalog {
+                "TinyASR catalog"
+            } else {
+                "Default 3 active"
+            })
+            .font(TextStyle::new(11.5, 500.0).lh(15.0))
+            .color(p.theme.text_secondary),
+        )
+        .child(
+            Button::new(if s.show_all_languages {
+                "Show default 3"
+            } else {
+                "All 70+ languages"
+            })
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut DashboardState| {
+                s.show_all_languages = !s.show_all_languages;
+            })
+            .build(kit),
+        );
 
     let left_col = col()
         .key("lang-modal-left")
         .grow(1.45)
         .min_w(0.0)
-        .gap(12.0)
+        .gap(10.0)
         .child(search_input)
+        .child(explore_toggle)
         .child(if visible_count == 0 {
             surface_card(p, "lang-search-empty")
                 .py(20.0)
                 .child(
-                    text("No matching language — clear the filter to see English, Hindi, and Hinglish.")
+                    text("No matching language — clear the filter to browse all TinyASR packs.")
                         .font(TextStyle::new(12.5, 400.0).lh(17.0))
                         .color(p.theme.text_secondary)
                         .wrap(),
                 )
         } else {
-            cards_grid
+            main_picker
         })
         .child(modal_script_bar(s, p, kit));
 
@@ -164,7 +193,7 @@ pub(crate) fn build_manage_languages_modal(
         .grow(0.85)
         .min_w(210.0)
         .padding(14.0)
-        .gap(10.0)
+        .gap(8.0)
         .radius(radii::CARD)
         .continuous_corners()
         .fill(p.surface_subtle)
@@ -175,56 +204,121 @@ pub(crate) fn build_manage_languages_modal(
                 .center_y()
                 .justify_between()
                 .child(
-                    text("Active Mode")
+                    text("Active")
                         .font(TextStyle::new(12.5, 600.0).lh(16.0))
                         .color(p.theme.text),
                 )
                 .child(
-                    text(if is_auto { "3 / 3" } else { "1 / 3" })
-                        .font(TextStyle::new(11.5, 600.0).lh(14.0))
-                        .color(p.accent),
+                    text(if let Some(extra) = &s.snapshot.settings.selected_extra_language {
+                        format!("1 ({extra})")
+                    } else if is_auto {
+                        format!("{}", s.snapshot.settings.enabled_languages.len())
+                    } else {
+                        "1".to_owned()
+                    })
+                    .font(TextStyle::new(11.5, 600.0).lh(14.0))
+                    .color(p.accent),
                 ),
         );
 
-    for spec in &THREE_LANGUAGES {
-        let on = is_auto || active == spec.mode;
-        if on {
-            let mode_to_drop = spec.mode;
-            selected_col = selected_col.child(
-                row()
-                    .key(format!("sel-row-{}", spec.title))
-                    .w_full()
-                    .py(5.0)
-                    .center_y()
-                    .justify_between()
-                    .child(
-                        text(format!("{} ({})", spec.title, spec.native_subtitle))
-                            .font(TextStyle::new(12.5, 500.0).lh(16.0))
-                            .color(p.theme.text),
-                    )
-                    .child(
-                        el().role("button")
-                            .label(format!("Switch away from {}", spec.title))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .size(22.0, 22.0)
-                            .radius(11.0)
-                            .center()
-                            .hover(p.theme.hover)
-                            .on_press(move |s: &mut DashboardState| {
-                                let fallback = if is_auto {
-                                    match mode_to_drop {
-                                        LanguageMode::English => LanguageMode::Hinglish,
-                                        _ => LanguageMode::English,
-                                    }
-                                } else {
-                                    LanguageMode::Auto
-                                };
-                                s.send(AppCommand::SetLanguage(fallback));
-                            })
-                            .child(icon(&ICON_MINUS, 11.0).color(p.theme.text_secondary)),
-                    ),
-            );
+    if let Some(extra_code) = &s.snapshot.settings.selected_extra_language {
+        let title = catalog_language_by_code(extra_code)
+            .map(|c| format!("{} ({})", c.title, c.native))
+            .unwrap_or_else(|| extra_code.clone());
+        selected_col = selected_col.child(
+            row()
+                .key("sel-row-extra-override")
+                .w_full()
+                .py(5.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text(title)
+                        .font(TextStyle::new(12.5, 500.0).lh(16.0))
+                        .color(p.theme.text),
+                )
+                .child(
+                    el().role("button")
+                        .label("Return to Auto mode")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(22.0, 22.0)
+                        .radius(11.0)
+                        .center()
+                        .hover(p.theme.hover)
+                        .on_press(|s: &mut DashboardState| {
+                            s.send(AppCommand::SetExplicitExtraLanguage(None))
+                        })
+                        .child(icon(&ICON_MINUS, 11.0).color(p.theme.text_secondary)),
+                ),
+        );
+    } else if is_auto {
+        for code in &s.snapshot.settings.enabled_languages {
+            if let Some(cat) = catalog_language_by_code(code) {
+                let code_own = code.clone();
+                selected_col = selected_col.child(
+                    row()
+                        .key(format!("sel-row-{}", cat.code))
+                        .w_full()
+                        .py(4.0)
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            text(format!("{} ({})", cat.title, cat.native))
+                                .font(TextStyle::new(12.5, 500.0).lh(16.0))
+                                .color(p.theme.text),
+                        )
+                        .child(
+                            el().role("button")
+                                .label(format!("Disable {}", cat.title))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .size(22.0, 22.0)
+                                .radius(11.0)
+                                .center()
+                                .hover(p.theme.hover)
+                                .on_press(move |s: &mut DashboardState| {
+                                    s.send(AppCommand::ToggleEnabledLanguage {
+                                        code: code_own.clone(),
+                                    });
+                                })
+                                .child(icon(&ICON_MINUS, 11.0).color(p.theme.text_secondary)),
+                        ),
+                );
+            }
+        }
+    } else {
+        for spec in &THREE_LANGUAGES {
+            let on = active == spec.mode;
+            if on {
+                selected_col = selected_col.child(
+                    row()
+                        .key(format!("sel-row-{}", spec.title))
+                        .w_full()
+                        .py(5.0)
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            text(format!("{} ({})", spec.title, spec.native_subtitle))
+                                .font(TextStyle::new(12.5, 500.0).lh(16.0))
+                                .color(p.theme.text),
+                        )
+                        .child(
+                            el().role("button")
+                                .label(format!("Switch back to Auto from {}", spec.title))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .size(22.0, 22.0)
+                                .radius(11.0)
+                                .center()
+                                .hover(p.theme.hover)
+                                .on_press(|s: &mut DashboardState| {
+                                    s.send(AppCommand::SetLanguage(LanguageMode::Auto));
+                                })
+                                .child(icon(&ICON_MINUS, 11.0).color(p.theme.text_secondary)),
+                        ),
+                );
+            }
         }
     }
 
@@ -374,20 +468,32 @@ fn modal_script_bar(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
         .child(script_seg)
 }
 
-/// Dedicated full-page Languages view with behavior switches and selective 5-file pack status.
+/// Dedicated full-page Languages view defaulting strictly to English, Hindi & Hinglish,
+/// with an expandable searchable catalog covering all 70+ TinyASR offline languages.
 pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
     let active_lang = s.snapshot.settings.language;
+    let extra_active = s.snapshot.settings.selected_extra_language.is_none();
 
-    let auto_card = auto_language_card(p, active_lang == LanguageMode::Auto);
+    let extra_enabled_count = s
+        .snapshot
+        .settings
+        .enabled_languages
+        .iter()
+        .filter(|c| !matches!(c.as_str(), "en" | "hi-Deva" | "hi"))
+        .count();
+
+    let auto_card = auto_language_card(p, active_lang == LanguageMode::Auto && extra_active, extra_enabled_count);
 
     let mut manual_cards = row().key("manual-language-cards").w_full().gap(space::S3);
     for spec in &THREE_LANGUAGES {
         manual_cards = manual_cards.child(language_card(
             p,
             spec,
-            active_lang == spec.mode,
+            active_lang == spec.mode && extra_active,
         ));
     }
+
+    let explorer_section = build_catalog_explorer_section(s, p, kit);
 
     let script_idx = match s.snapshot.settings.hinglish_script {
         HinglishScript::MixedDevanagari => 0,
@@ -602,6 +708,12 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
                 .child(
                     col()
                         .gap(space::S2)
+                        .child(section_kicker(p, "More Languages"))
+                        .child(explorer_section),
+                )
+                .child(
+                    col()
+                        .gap(space::S2)
                         .child(section_kicker(p, "Behavior"))
                         .child(behavior_card),
                 )
@@ -626,14 +738,19 @@ fn radio_dot(p: &WinFlowPalette, selected: bool) -> El {
     ring
 }
 
-fn auto_language_card(p: &WinFlowPalette, selected: bool) -> El {
+fn auto_language_card(p: &WinFlowPalette, selected: bool, extra_count: usize) -> El {
+    let badge_label = if extra_count > 0 {
+        format!("Active · EN · HI · HING + {extra_count}")
+    } else {
+        "Active · EN · HI · HING".to_owned()
+    };
     let status_meta = if selected {
         row()
             .gap(5.0)
             .center_y()
             .child(icon(&ICON_CHECK, 13.0).color(p.accent))
             .child(
-                text("Active · EN · HI · HING")
+                text(badge_label)
                     .font(TextStyle::new(11.5, 600.0).lh(15.0))
                     .color(p.accent),
             )
@@ -736,7 +853,7 @@ fn language_card(p: &WinFlowPalette, spec: &ThreeLangSpec, selected: bool) -> El
 }
 
 fn model_file_row(item: &ModelFileStatus, p: &WinFlowPalette) -> El {
-    let role_desc = match item.id {
+    let role_desc = match item.id.as_str() {
         "asr-en" => "English encoder/decoder + EOU head",
         "asr-hi" => "Hindi & Hinglish ASR weights",
         "vad" => "Silero Voice Activity Detector",
@@ -786,4 +903,396 @@ fn model_file_row(item: &ModelFileStatus, p: &WinFlowPalette) -> El {
                         .color(p.theme.text_secondary),
                 ),
         )
+}
+
+fn active_extra_none(s: &DashboardState) -> bool {
+    s.snapshot.settings.selected_extra_language.is_none()
+}
+
+fn pack_installed_in_snap(s: &DashboardState, pack_id: &str) -> bool {
+    s.snapshot
+        .model_statuses
+        .iter()
+        .any(|m| m.id == pack_id && m.present)
+}
+
+fn lang_enabled_in_snap(s: &DashboardState, code: &str) -> bool {
+    s.snapshot
+        .settings
+        .enabled_languages
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(code))
+}
+
+fn filter_catalog_languages(q: &str, region_filter: usize) -> Vec<&'static CatalogLanguage> {
+    ALL_CATALOG_LANGUAGES
+        .iter()
+        .filter(|cat| {
+            match region_filter {
+                1 => cat.group == LanguageGroup::IndianRegional || cat.group == LanguageGroup::DefaultThree,
+                2 => cat.group == LanguageGroup::Global,
+                _ => true,
+            }
+        })
+        .filter(|cat| {
+            if q.is_empty() {
+                return true;
+            }
+            cat.title.to_lowercase().contains(q)
+                || cat.native.to_lowercase().contains(q)
+                || cat.code.to_lowercase().contains(q)
+        })
+        .collect()
+}
+
+fn build_modal_catalog_grid(
+    s: &DashboardState,
+    p: &WinFlowPalette,
+    kit: &Kit,
+    q: &str,
+    visible_count: &mut usize,
+) -> El {
+    let matches = filter_catalog_languages(q, s.language_region_filter);
+    *visible_count = matches.len();
+    let mut list = col()
+        .key("modal-catalog-scroll")
+        .w_full()
+        .max_h(260.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .gap(8.0);
+
+    for chunk in matches.chunks(2) {
+        let mut r = row().w_full().gap(8.0);
+        for &cat in chunk {
+            r = r.child(catalog_lang_tile(s, p, kit, cat));
+        }
+        if chunk.len() == 1 {
+            r = r.child(el().grow(1.0).min_w(0.0));
+        }
+        list = list.child(r);
+    }
+    list
+}
+
+fn build_catalog_explorer_section(
+    s: &DashboardState,
+    p: &WinFlowPalette,
+    kit: &Kit,
+) -> El {
+    let q = s.language_search.text.trim().to_lowercase();
+    let expanded = s.show_all_languages || !q.is_empty();
+
+    let extra_active: Vec<&'static CatalogLanguage> = ALL_CATALOG_LANGUAGES
+        .iter()
+        .filter(|c| c.group != LanguageGroup::DefaultThree)
+        .filter(|c| {
+            lang_enabled_in_snap(s, c.code)
+                || s.snapshot
+                    .settings
+                    .selected_extra_language
+                    .as_deref()
+                    .is_some_and(|x| x.eq_ignore_ascii_case(c.code))
+        })
+        .collect();
+
+    let header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(space::S3)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Add Indian regional or global offline languages")
+                        .font(TextStyle::new(13.5, 500.0).lh(18.0))
+                        .color(p.theme.text),
+                )
+                .child(
+                    text("Marathi, Tamil, Telugu, Gujarati, Bengali, Russian, French, Japanese, and 60+ more")
+                        .font(TextStyle::new(11.5, 400.0).lh(15.0))
+                        .color(p.theme.text_secondary),
+                ),
+        )
+        .child(
+            Button::new(if expanded { "Collapse" } else { "Browse 70+" })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut DashboardState| {
+                    s.show_all_languages = !s.show_all_languages;
+                })
+                .build(kit),
+        );
+
+    let mut container = surface_card(p, "all-languages-explorer")
+        .padding(16.0)
+        .gap(12.0)
+        .child(header);
+
+    if !extra_active.is_empty() && !expanded {
+        let mut active_strip = row().w_full().gap(8.0);
+        for cat in extra_active.iter().take(4) {
+            let is_override = s
+                .snapshot
+                .settings
+                .selected_extra_language
+                .as_deref()
+                .is_some_and(|x| x.eq_ignore_ascii_case(cat.code));
+            let is_on = lang_enabled_in_snap(s, cat.code);
+            let code_own = cat.code.to_owned();
+            active_strip = active_strip.child(
+                row()
+                    .key(format!("extra-pill-{}", cat.code))
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(radii::PANEL)
+                    .continuous_corners()
+                    .fill(if is_on || is_override {
+                        p.accent_soft
+                    } else {
+                        p.surface_subtle
+                    })
+                    .border(
+                        1.0,
+                        if is_on || is_override {
+                            p.accent
+                        } else {
+                            p.hairline
+                        },
+                    )
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut DashboardState| {
+                        s.send(AppCommand::ToggleEnabledLanguage {
+                            code: code_own.clone(),
+                        });
+                    })
+                    .child(
+                        text(format!("{} · {}", cat.title, cat.native))
+                            .font(TextStyle::new(12.0, 500.0).lh(15.0))
+                            .color(p.theme.text),
+                    ),
+            );
+        }
+        container = container.child(active_strip);
+    }
+
+    if expanded {
+        let filter_seg =
+            SegmentedControl::new(&["All", "India", "Global"], Some(s.language_region_filter))
+                .fit()
+                .on_pick(|s: &mut DashboardState, idx, _| {
+                    s.language_region_filter = idx;
+                })
+                .build(kit);
+
+        let search_row = row()
+            .w_full()
+            .gap(space::S2)
+            .center_y()
+            .child(
+                el().grow(1.0).min_w(0.0).child(
+                    TextInput::new(&s.language_search)
+                        .leading_icon(&ICON_SEARCH)
+                        .placeholder("Search Tamil, Marathi, Russian, French, Japanese...")
+                        .clear_button()
+                        .width(None)
+                        .on_edit(|s: &mut DashboardState| &mut s.language_search)
+                        .build(kit),
+                ),
+            )
+            .child(filter_seg);
+
+        container = container.child(search_row);
+
+        let matches = filter_catalog_languages(&q, s.language_region_filter);
+        if matches.is_empty() {
+            container = container.child(
+                text("No matching language found.")
+                    .font(TextStyle::new(12.5, 400.0).lh(16.0))
+                    .color(p.theme.text_secondary),
+            );
+        } else {
+            let mut grid = col().w_full().gap(8.0);
+            for chunk in matches.chunks(3) {
+                let mut r = row().w_full().gap(8.0);
+                for &cat in chunk {
+                    r = r.child(catalog_lang_tile(s, p, kit, cat));
+                }
+                for _ in chunk.len()..3 {
+                    r = r.child(el().grow(1.0).min_w(0.0));
+                }
+                grid = grid.child(r);
+            }
+            container = container.child(grid);
+        }
+    }
+
+    container
+}
+
+fn catalog_lang_tile(
+    s: &DashboardState,
+    p: &WinFlowPalette,
+    kit: &Kit,
+    cat: &'static CatalogLanguage,
+) -> El {
+    let installed = pack_installed_in_snap(s, cat.pack_id);
+    let enabled = lang_enabled_in_snap(s, cat.code);
+    let is_override = s
+        .snapshot
+        .settings
+        .selected_extra_language
+        .as_deref()
+        .is_some_and(|x| x.eq_ignore_ascii_case(cat.code));
+    let pack = pack_by_id(cat.pack_id);
+    let size_text = if installed {
+        if (cat.pack_id == "asr-hi" && cat.code != "hi-Deva" && cat.code != "hi")
+            || (cat.pack_id == "asr-en" && cat.code != "en")
+        {
+            "0 MB · Shared".to_owned()
+        } else {
+            "Installed".to_owned()
+        }
+    } else if let Some(art) = pack {
+        format_mib(art.compressed_bytes)
+    } else {
+        "Pack".to_owned()
+    };
+
+    let code_toggle = cat.code.to_owned();
+    let code_only = cat.code.to_owned();
+    let code_dl = cat.code.to_owned();
+    let pack_id_del = cat.pack_id.to_owned();
+    let can_uninstall = installed
+        && !matches!(cat.pack_id, "asr-en" | "asr-hi")
+        && !s.snapshot.downloading_models;
+
+    let action_row = if installed {
+        let mut r = row().w_full().center_y().justify_between().gap(4.0).child(
+            Button::new(if enabled { "Active" } else { "Enable" })
+                .variant(if enabled {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Contrast
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut DashboardState| {
+                    s.send(AppCommand::ToggleEnabledLanguage {
+                        code: code_toggle.clone(),
+                    });
+                })
+                .build(kit),
+        );
+        let mut sub = row().gap(4.0).center_y().child(
+            Button::new(if is_override { "Locked" } else { "Use only" })
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut DashboardState| {
+                    let next = if s
+                        .snapshot
+                        .settings
+                        .selected_extra_language
+                        .as_deref()
+                        .is_some_and(|x| x.eq_ignore_ascii_case(&code_only))
+                    {
+                        None
+                    } else {
+                        Some(code_only.clone())
+                    };
+                    s.send(AppCommand::SetExplicitExtraLanguage(next));
+                })
+                .build(kit),
+        );
+        if can_uninstall {
+            sub = sub.child(
+                el().role("button")
+                    .label(format!("Uninstall {} pack", cat.title))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .center()
+                    .hover(p.theme.hover)
+                    .on_press(move |s: &mut DashboardState| {
+                        s.send(AppCommand::UninstallPack {
+                            pack_id: pack_id_del.clone(),
+                        });
+                    })
+                    .child(icon(&ICON_TRASH, 12.0).color(p.theme.text_secondary)),
+            );
+        }
+        r = r.child(sub);
+        r
+    } else {
+        row().w_full().center_y().justify_between().child(
+            Button::new(if s.snapshot.downloading_models {
+                "Wait..."
+            } else {
+                "Download"
+            })
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .disabled(s.snapshot.downloading_models)
+            .on_press(move |s: &mut DashboardState| {
+                s.send(AppCommand::DownloadLanguagePack {
+                    code: code_dl.clone(),
+                });
+            })
+            .build(kit),
+        )
+    };
+
+    col()
+        .key(format!("cat-{}", cat.code))
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(6.0)
+        .radius(radii::PANEL)
+        .continuous_corners()
+        .fill(if enabled || is_override {
+            p.accent_soft
+        } else {
+            p.surface
+        })
+        .border(
+            if is_override || enabled { 1.4 } else { 1.0 },
+            if is_override || enabled {
+                p.accent
+            } else {
+                p.hairline
+            },
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    text(cat.title)
+                        .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                        .color(p.theme.text),
+                )
+                .child(
+                    text(size_text)
+                        .font(TextStyle::new(10.5, 500.0).lh(14.0))
+                        .color(if installed {
+                            p.success
+                        } else {
+                            p.theme.text_secondary
+                        }),
+                ),
+        )
+        .child(
+            text(cat.native)
+                .font(TextStyle::new(11.5, 400.0).lh(15.0))
+                .color(p.theme.text_secondary)
+                .truncate(),
+        )
+        .child(action_row)
 }

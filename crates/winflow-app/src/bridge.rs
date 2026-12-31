@@ -9,22 +9,29 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::{AppHandle, Live, LiveText, OverlayHandle, ScreenEdge, Tray};
+use serde::{Deserialize, Serialize};
 use winflow_asr::catalog::{
     REQUIRED_ARTIFACTS, artifacts_for_languages, core_and_any_pack_present, missing_artifacts,
+};
+use winflow_asr::catalog_all::{
+    ALL_PACK_ARTIFACTS, artifacts_for_language_codes, artifacts_for_pack_ids,
+    catalog_language_by_code, pack_by_id,
 };
 use winflow_asr::{AsrCommand, AsrEngine, AsrWorkerEvent, ModelsLoadState};
 use winflow_audio::{AudioDeviceInfo, AudioMeter, BAND_COUNT, CaptureSession, list_capture_devices};
 use winflow_core::{
     AppPaths, AppSettings, DictEntryId, DictationMachine, DictionaryStore, FocusTarget,
     HistoryStore, HudPosition, HudPresentation, InjectionMethod, LanguageMode, MachineEffect,
-    MachineInput, SessionId, SnippetId, ToastKind, TranscriptId, UnixMs, load_json_or_default,
-    save_json_pretty,
+    MachineInput, SessionId, SnippetId, ToastKind, TranscriptId, UnixMs, default_enabled_languages,
+    load_json_or_default, save_json_pretty,
 };
 
 #[cfg(target_os = "windows")]
 use winflow_win32::caps_hook::{CapsHook, HookEvent};
 #[cfg(target_os = "windows")]
 use winflow_win32::focus::TargetWindowToken;
+#[cfg(target_os = "windows")]
+use winflow_win32::hud_pill::Win32Hud;
 #[cfg(target_os = "windows")]
 use winflow_win32::inject::DeliveryStatus;
 
@@ -54,20 +61,21 @@ fn wait_timeout_unpoisoned<'a, T>(
 }
 
 /// Integrity snapshot for one selective model artifact on disk.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ModelFileStatus {
-    pub id: &'static str,
-    pub unpacked_filename: &'static str,
+    pub id: String,
+    pub unpacked_filename: String,
     pub compressed_bytes: u64,
     pub present: bool,
     pub size_bytes: u64,
 }
 
 /// Complete read-only state pushed from [`Orchestrator`] to [`DashboardState`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct UiSnapshot {
     pub models_dir: String,
     pub settings: AppSettings,
+    #[serde(skip)]
     pub detected_gpus: Vec<GpuDeviceSummary>,
     pub history: HistoryStore,
     pub dictionary: DictionaryStore,
@@ -80,7 +88,7 @@ pub(crate) struct UiSnapshot {
     pub download_bytes_done: u64,
     pub download_bytes_total: u64,
     pub download_speed_bps: u64,
-    pub download_file_phases: Vec<(&'static str, ModelDownloadPhase)>,
+    pub download_file_phases: Vec<(String, ModelDownloadPhase)>,
     pub mic_test_active: bool,
     pub caps_test_detected: bool,
     pub caps_hook_error: Option<String>,
@@ -94,8 +102,8 @@ impl UiSnapshot {
         let model_statuses: Vec<ModelFileStatus> = REQUIRED_ARTIFACTS
             .iter()
             .map(|a| ModelFileStatus {
-                id: a.id,
-                unpacked_filename: a.unpacked_filename,
+                id: a.id.to_owned(),
+                unpacked_filename: a.unpacked_filename.to_owned(),
                 compressed_bytes: a.compressed_bytes,
                 present: true,
                 size_bytes: a.compressed_bytes,
@@ -103,7 +111,7 @@ impl UiSnapshot {
             .collect();
         let file_phases = REQUIRED_ARTIFACTS
             .iter()
-            .map(|a| (a.id, ModelDownloadPhase::Installed))
+            .map(|a| (a.id.to_owned(), ModelDownloadPhase::Installed))
             .collect();
         Self {
             models_dir: AppPaths::resolve_default()
@@ -137,11 +145,16 @@ impl UiSnapshot {
 }
 
 /// Commands dispatched asynchronously from Rune UI views or Tray events.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum AppCommand {
     OpenDashboard,
     SetLanguage(LanguageMode),
     CycleLanguage,
+    ToggleEnabledLanguage { code: String },
+    SetExplicitExtraLanguage(Option<String>),
+    DownloadLanguagePack { code: String },
+    DownloadLanguageCodes { codes: Vec<String> },
+    UninstallPack { pack_id: String },
     ToggleDictationFromUi,
     CancelDictation,
     StopDictation,
@@ -233,6 +246,16 @@ impl AppBridge {
 
 /// Preloads initial persisted state fast on disk before creating the main app window.
 pub(crate) fn load_initial_snapshot() -> UiSnapshot {
+    load_initial_snapshot_inner(true)
+}
+
+/// Preloads daemon startup state without probing GPU adapters (avoiding DX12 UMD init).
+#[cfg(target_os = "windows")]
+pub(crate) fn load_initial_snapshot_for_daemon() -> UiSnapshot {
+    load_initial_snapshot_inner(false)
+}
+
+fn load_initial_snapshot_inner(probe_gpus: bool) -> UiSnapshot {
     let paths = AppPaths::resolve_default();
     let _ = paths.ensure_dirs();
     let mut settings: AppSettings = load_json_or_default(&paths.config_file).unwrap_or_default();
@@ -245,11 +268,15 @@ pub(crate) fn load_initial_snapshot() -> UiSnapshot {
         load_json_or_default(&paths.dictionary_file).unwrap_or_default();
     dictionary.sanitize();
     let devices = list_capture_devices();
-    let detected_gpus = collect_hardware_gpus();
+    let detected_gpus = if probe_gpus {
+        collect_hardware_gpus()
+    } else {
+        Vec::new()
+    };
     let model_statuses = collect_model_statuses(&paths.models_dir);
-    let missing: Vec<&'static str> = missing_artifacts(&paths.models_dir)
+    let missing: Vec<String> = missing_artifacts(&paths.models_dir)
         .into_iter()
-        .map(|a| a.unpacked_filename)
+        .map(|a| a.unpacked_filename.to_owned())
         .collect();
     let models_state = if core_and_any_pack_present(&paths.models_dir) {
         ModelsLoadState::Loading
@@ -262,7 +289,7 @@ pub(crate) fn load_initial_snapshot() -> UiSnapshot {
         .iter()
         .map(|m| {
             (
-                m.id,
+                m.id.clone(),
                 if m.present {
                     ModelDownloadPhase::Installed
                 } else {
@@ -306,6 +333,8 @@ pub(crate) enum OrchestratorEvent {
     Command(AppCommand),
     #[cfg(target_os = "windows")]
     Hook(HookEvent),
+    #[cfg(target_os = "windows")]
+    ChildUiDisconnected,
     Asr(AsrWorkerEvent),
     FocusReady(FocusTarget),
     DeliveryFallback(String),
@@ -319,7 +348,7 @@ pub(crate) enum OrchestratorEvent {
         total_bytes: u64,
         speed_bps: u64,
         model_statuses: Vec<ModelFileStatus>,
-        file_phases: Vec<(&'static str, ModelDownloadPhase)>,
+        file_phases: Vec<(String, ModelDownloadPhase)>,
     },
     DownloadFinished {
         ok: bool,
@@ -327,7 +356,7 @@ pub(crate) enum OrchestratorEvent {
         error: Option<String>,
         message: String,
         model_statuses: Vec<ModelFileStatus>,
-        file_phases: Vec<(&'static str, ModelDownloadPhase)>,
+        file_phases: Vec<(String, ModelDownloadPhase)>,
     },
 }
 
@@ -424,6 +453,8 @@ impl MeterPump {
         meter: Arc<AudioMeter>,
         bars: Arc<[Live<f32>; BAND_COUNT]>,
         mic_test_level: Arc<Live<f32>>,
+        #[cfg(target_os = "windows")] win32_hud: Option<Arc<Win32Hud>>,
+        #[cfg(target_os = "windows")] ipc_host: Option<Arc<crate::ipc::IpcServerHost>>,
     ) -> Self {
         let shared = Arc::new((
             Mutex::new(MeterShared {
@@ -453,19 +484,28 @@ impl MeterPump {
                     drop(guard);
 
                     if dict_on {
-                        for (i, (live, &val)) in bars.iter().zip(snap.iter()).enumerate() {
-                            // Blend a gentle harmonic wave breath when paused between words so
-                            // the 12-band equalizer feels alive rather than frozen as flat dots.
+                        let mut frame_bars = [0.14_f32; BAND_COUNT];
+                        for (i, ((live, out), &val)) in
+                            bars.iter().zip(frame_bars.iter_mut()).zip(snap.iter()).enumerate()
+                        {
                             let breath = 0.14
-                                + 0.08
-                                    * (0.5 + 0.5 * (wave_phase - (i as f32) * 0.55).sin());
+                                + 0.08 * (0.5 + 0.5 * (wave_phase - (i as f32) * 0.55).sin());
                             let height = (breath + val * 0.86).clamp(0.14, 1.0);
+                            *out = height;
                             live.set(height);
+                        }
+                        #[cfg(target_os = "windows")]
+                        if let Some(hud) = &win32_hud {
+                            hud.set_bars(&frame_bars);
                         }
                         wave_phase = (wave_phase + 0.16) % std::f32::consts::TAU;
                     }
                     if test_on {
                         mic_test_level.set(rms);
+                        #[cfg(target_os = "windows")]
+                        if let Some(host) = &ipc_host {
+                            host.push_telemetry(Some(rms), None, None);
+                        }
                     }
 
                     thread::sleep(Duration::from_millis(16));
@@ -570,7 +610,47 @@ impl UpdateProgressTicker {
     }
 }
 
-/// Spawns the live Win-Flow orchestrator thread and all supporting worker threads.
+pub(crate) enum UiSink {
+    #[cfg(target_os = "windows")]
+    Ipc(Arc<crate::ipc::IpcServerHost>),
+    #[allow(dead_code)]
+    RuneApp(AppHandle<DashboardState>),
+}
+
+pub(crate) enum HudSink {
+    #[cfg(target_os = "windows")]
+    Win32(Arc<Win32Hud>),
+    #[allow(dead_code)]
+    RuneOverlay(OverlayHandle<HudState>),
+}
+
+/// Runs the split-process Windows daemon orchestrator loop on the calling thread until exit.
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_daemon_orchestrator_blocking(
+    orch_tx: Sender<OrchestratorEvent>,
+    orch_rx: Receiver<OrchestratorEvent>,
+    bridge: AppBridge,
+    cmd_rx: Receiver<AppCommand>,
+    initial: UiSnapshot,
+    ipc_host: Arc<crate::ipc::IpcServerHost>,
+    win32_hud: Arc<Win32Hud>,
+    tray_slot: Arc<Mutex<Option<Tray>>>,
+) {
+    run_orchestrator_inner(
+        orch_tx,
+        orch_rx,
+        bridge,
+        cmd_rx,
+        initial,
+        UiSink::Ipc(ipc_host),
+        HudSink::Win32(win32_hud),
+        tray_slot,
+    );
+}
+
+/// Spawns the live Win-Flow orchestrator thread (in-process Rune fallback on non-Windows targets).
+#[allow(dead_code)]
 pub(crate) fn start_orchestrator(
     bridge: AppBridge,
     cmd_rx: Receiver<AppCommand>,
@@ -582,31 +662,35 @@ pub(crate) fn start_orchestrator(
     thread::Builder::new()
         .name("winflow-orchestrator".to_owned())
         .spawn(move || {
-            run_orchestrator(
+            let (orch_tx, orch_rx) = mpsc::channel();
+            run_orchestrator_inner(
+                orch_tx,
+                orch_rx,
                 bridge,
                 cmd_rx,
                 initial,
-                app_handle,
-                hud_handle,
+                UiSink::RuneApp(app_handle),
+                HudSink::RuneOverlay(hud_handle),
                 tray_slot,
             );
         })
         .ok()
 }
 
-fn run_orchestrator(
+#[allow(clippy::too_many_arguments)]
+fn run_orchestrator_inner(
+    orch_tx: Sender<OrchestratorEvent>,
+    orch_rx: Receiver<OrchestratorEvent>,
     bridge: AppBridge,
     cmd_rx: Receiver<AppCommand>,
     mut snap: UiSnapshot,
-    app_handle: AppHandle<DashboardState>,
-    hud_handle: OverlayHandle<HudState>,
+    ui_sink: UiSink,
+    hud_sink: HudSink,
     tray_slot: Arc<Mutex<Option<Tray>>>,
 ) {
     let epoch = Instant::now();
     let paths = AppPaths::resolve_default();
     let _ = paths.ensure_dirs();
-
-    let (orch_tx, orch_rx) = mpsc::channel::<OrchestratorEvent>();
 
     // Forward UI/tray commands into the unified orchestrator event loop.
     {
@@ -657,9 +741,10 @@ fn run_orchestrator(
     .ok();
 
     if let Some(engine) = &asr {
-        engine.send(AsrCommand::EnsureModels {
+        engine.send(AsrCommand::PrepareModels {
             models_dir: paths.models_dir.clone(),
             low_ram_mode: snap.settings.low_ram_mode,
+            idle_unload_secs: snap.settings.idle_unload_secs,
         });
     }
 
@@ -675,7 +760,21 @@ fn run_orchestrator(
 
     // Audio capture meter + PCM forwarding pump (active session ID stays synchronized via Release/Acquire).
     let meter = Arc::new(AudioMeter::new());
-    let mut meter_pump = MeterPump::spawn(Arc::clone(&meter), bridge.bars(), bridge.mic_test_level());
+    let mut meter_pump = MeterPump::spawn(
+        Arc::clone(&meter),
+        bridge.bars(),
+        bridge.mic_test_level(),
+        #[cfg(target_os = "windows")]
+        match &hud_sink {
+            HudSink::Win32(hud) => Some(Arc::clone(hud)),
+            HudSink::RuneOverlay(_) => None,
+        },
+        #[cfg(target_os = "windows")]
+        match &ui_sink {
+            UiSink::Ipc(host) => Some(Arc::clone(host)),
+            UiSink::RuneApp(_) => None,
+        },
+    );
     let mut timer = TimerWakeup::spawn(orch_tx.clone(), epoch);
     let mut update_ticker = UpdateProgressTicker::spawn(orch_tx.clone());
 
@@ -702,10 +801,12 @@ fn run_orchestrator(
     let mut prev_hud_visible = false;
     let mut download_cancel: Option<Arc<AtomicBool>> = None;
 
-    push_ui_snapshot(&app_handle, &snap);
-    apply_hud_edge(&hud_handle, snap.settings.hud_position);
+    push_ui_snapshot(&ui_sink, &snap);
+    apply_hud_edge(&hud_sink, snap.settings.hud_position);
     let show_live = snap.settings.show_live_preview_in_hud;
-    hud_handle.update(move |hud, _| hud.show_live_preview = show_live);
+    if let HudSink::RuneOverlay(hud_handle) = &hud_sink {
+        hud_handle.update(move |hud, _| hud.show_live_preview = show_live);
+    }
 
     while let Ok(event) = orch_rx.recv() {
         let mut snapshot_dirty = false;
@@ -717,13 +818,22 @@ fn run_orchestrator(
                     break;
                 }
                 AppCommand::OpenDashboard => {
-                    app_handle.open();
-                    app_handle.focus();
+                    match &ui_sink {
+                        #[cfg(target_os = "windows")]
+                        UiSink::Ipc(host) => host.open_or_focus_ui(),
+                        UiSink::RuneApp(app_handle) => {
+                            app_handle.open();
+                            app_handle.focus();
+                        }
+                    }
                     updater.set_app_focused(true);
                 }
                 AppCommand::SetLanguage(lang) => {
-                    if snap.settings.language != lang {
+                    let changed = snap.settings.language != lang
+                        || snap.settings.selected_extra_language.is_some();
+                    if changed {
                         snap.settings.language = lang;
+                        snap.settings.selected_extra_language = None;
                         let _ = save_json_pretty(&paths.config_file, &snap.settings);
                         effects.extend(
                             machine.step(MachineInput::UpdateSettings(snap.settings.clone()), &snap.dictionary),
@@ -733,10 +843,48 @@ fn run_orchestrator(
                     }
                 }
                 AppCommand::CycleLanguage => {
+                    snap.settings.selected_extra_language = None;
                     effects.extend(machine.step(MachineInput::CycleLanguage, &snap.dictionary));
                     snap.settings.language = machine.settings().language;
                     let _ = save_json_pretty(&paths.config_file, &snap.settings);
                     sync_tray(&tray_slot, snap.settings.language, machine.is_listening());
+                    snapshot_dirty = true;
+                }
+                AppCommand::ToggleEnabledLanguage { code } => {
+                    if let Some(pos) = snap
+                        .settings
+                        .enabled_languages
+                        .iter()
+                        .position(|c| c.eq_ignore_ascii_case(&code))
+                    {
+                        if snap.settings.enabled_languages.len() > 1 {
+                            snap.settings.enabled_languages.remove(pos);
+                            if snap
+                                .settings
+                                .selected_extra_language
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case(&code))
+                            {
+                                snap.settings.selected_extra_language = None;
+                            }
+                            let _ = save_json_pretty(&paths.config_file, &snap.settings);
+                            snapshot_dirty = true;
+                        }
+                    } else if let Some(cat) = catalog_language_by_code(&code) {
+                        snap.settings.enabled_languages.push(cat.code.to_owned());
+                        let _ = save_json_pretty(&paths.config_file, &snap.settings);
+                        snapshot_dirty = true;
+                    }
+                }
+                AppCommand::SetExplicitExtraLanguage(code_opt) => {
+                    snap.settings.selected_extra_language = code_opt;
+                    if snap.settings.selected_extra_language.is_some() {
+                        snap.settings.language = LanguageMode::Auto;
+                    }
+                    let _ = save_json_pretty(&paths.config_file, &snap.settings);
+                    effects.extend(
+                        machine.step(MachineInput::UpdateSettings(snap.settings.clone()), &snap.dictionary),
+                    );
                     snapshot_dirty = true;
                 }
                 AppCommand::ToggleDictationFromUi => {
@@ -772,6 +920,7 @@ fn run_orchestrator(
                 AppCommand::UpdateSettings(mut next) => {
                     let prev_autostart = snap.settings.launch_at_login;
                     let prev_low_ram = snap.settings.low_ram_mode;
+                    let prev_idle_unload = snap.settings.idle_unload_secs;
                     let prev_hud_pos = snap.settings.hud_position;
                     let prev_gpu_pref = snap.settings.gpu_preference;
                     let prev_auto_check = snap.settings.auto_check_updates;
@@ -789,16 +938,19 @@ fn run_orchestrator(
                         apply_gpu_preference(next.gpu_preference);
                     }
                     if next.hud_position != prev_hud_pos {
-                        apply_hud_edge(&hud_handle, next.hud_position);
+                        apply_hud_edge(&hud_sink, next.hud_position);
                     }
                     let show_live = next.show_live_preview_in_hud;
-                    hud_handle.update(move |hud, _| hud.show_live_preview = show_live);
-                    if next.low_ram_mode != prev_low_ram
+                    if let HudSink::RuneOverlay(hud_handle) = &hud_sink {
+                        hud_handle.update(move |hud, _| hud.show_live_preview = show_live);
+                    }
+                    if (next.low_ram_mode != prev_low_ram
+                        || next.idle_unload_secs != prev_idle_unload)
                         && let Some(engine) = &asr
                     {
-                        engine.send(AsrCommand::EnsureModels {
-                            models_dir: paths.models_dir.clone(),
+                        engine.send(AsrCommand::UpdateConfig {
                             low_ram_mode: next.low_ram_mode,
+                            idle_unload_secs: next.idle_unload_secs,
                         });
                     }
 
@@ -967,6 +1119,142 @@ fn run_orchestrator(
                             });
                     }
                 }
+                AppCommand::DownloadLanguagePack { code } => {
+                    if !snap.downloading_models
+                        && let Some(cat) = catalog_language_by_code(&code)
+                    {
+                        if !snap
+                            .settings
+                            .enabled_languages
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case(cat.code))
+                        {
+                            snap.settings.enabled_languages.push(cat.code.to_owned());
+                            let _ = save_json_pretty(&paths.config_file, &snap.settings);
+                        }
+                        let selected = artifacts_for_pack_ids(&[cat.pack_id], true);
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        download_cancel = Some(Arc::clone(&cancel));
+                        snap.downloading_models = true;
+                        snap.download_error = None;
+                        snap.download_bytes_done = 0;
+                        snap.download_bytes_total = selected
+                            .iter()
+                            .filter(|a| {
+                                !paths
+                                    .models_dir
+                                    .join(a.unpacked_filename)
+                                    .metadata()
+                                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+                            })
+                            .map(|a| a.compressed_bytes)
+                            .sum();
+                        snap.download_speed_bps = 0;
+                        snap.download_status =
+                            Some(format!("Downloading {} pack...", cat.title));
+                        bridge.model_dl_progress().set(0.0);
+                        snapshot_dirty = true;
+                        let models_dir = paths.models_dir.clone();
+                        let tx = orch_tx.clone();
+                        let live_prog = bridge.model_dl_progress();
+                        let _ = thread::Builder::new()
+                            .name("winflow-model-dl".to_owned())
+                            .spawn(move || {
+                                run_selective_download_worker(
+                                    &models_dir,
+                                    selected,
+                                    cancel,
+                                    live_prog,
+                                    tx,
+                                )
+                            });
+                    }
+                }
+                AppCommand::DownloadLanguageCodes { codes } => {
+                    if !snap.downloading_models {
+                        for code in &codes {
+                            if let Some(cat) = catalog_language_by_code(code)
+                                && !snap
+                                    .settings
+                                    .enabled_languages
+                                    .iter()
+                                    .any(|c| c.eq_ignore_ascii_case(cat.code))
+                            {
+                                snap.settings.enabled_languages.push(cat.code.to_owned());
+                            }
+                        }
+                        let _ = save_json_pretty(&paths.config_file, &snap.settings);
+                        let selected = artifacts_for_language_codes(&codes);
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        download_cancel = Some(Arc::clone(&cancel));
+                        snap.downloading_models = true;
+                        snap.download_error = None;
+                        snap.download_bytes_done = 0;
+                        snap.download_bytes_total = selected
+                            .iter()
+                            .filter(|a| {
+                                !paths
+                                    .models_dir
+                                    .join(a.unpacked_filename)
+                                    .metadata()
+                                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+                            })
+                            .map(|a| a.compressed_bytes)
+                            .sum();
+                        snap.download_speed_bps = 0;
+                        snap.download_status = Some("Starting language pack download...".to_owned());
+                        bridge.model_dl_progress().set(0.0);
+                        snapshot_dirty = true;
+                        let models_dir = paths.models_dir.clone();
+                        let tx = orch_tx.clone();
+                        let live_prog = bridge.model_dl_progress();
+                        let _ = thread::Builder::new()
+                            .name("winflow-model-dl".to_owned())
+                            .spawn(move || {
+                                run_selective_download_worker(
+                                    &models_dir,
+                                    selected,
+                                    cancel,
+                                    live_prog,
+                                    tx,
+                                )
+                            });
+                    }
+                }
+                AppCommand::UninstallPack { pack_id } => {
+                    if !machine.is_busy()
+                        && !snap.downloading_models
+                        && let Some(art) = pack_by_id(&pack_id)
+                    {
+                        if let Some(engine) = &asr {
+                            engine.send(AsrCommand::UnloadModels);
+                        }
+                        let file_path = paths.models_dir.join(art.unpacked_filename);
+                        let _ = std::fs::remove_file(file_path);
+
+                        snap.settings.enabled_languages.retain(|c| {
+                            catalog_language_by_code(c).is_some_and(|cat| cat.pack_id != art.id)
+                        });
+                        if snap.settings.enabled_languages.is_empty() {
+                            snap.settings.enabled_languages = default_enabled_languages();
+                        }
+                        if let Some(extra) = snap.settings.selected_extra_language.as_deref()
+                            && catalog_language_by_code(extra).is_some_and(|cat| cat.pack_id == art.id)
+                        {
+                            snap.settings.selected_extra_language = None;
+                        }
+                        let _ = save_json_pretty(&paths.config_file, &snap.settings);
+                        snap.model_statuses = collect_model_statuses(&paths.models_dir);
+                        if let Some(engine) = &asr {
+                            engine.send(AsrCommand::PrepareModels {
+                                models_dir: paths.models_dir.clone(),
+                                low_ram_mode: snap.settings.low_ram_mode,
+                                idle_unload_secs: snap.settings.idle_unload_secs,
+                            });
+                        }
+                        snapshot_dirty = true;
+                    }
+                }
                 AppCommand::CancelModelDownload => {
                     if let Some(flag) = download_cancel.take() {
                         flag.store(true, Ordering::Release);
@@ -1032,7 +1320,7 @@ fn run_orchestrator(
                             // Wait during onboarding if models are missing so pressing CapsLock tests
                             // the hook cleanly without flashing a dictation error toast.
                             if !core_and_any_pack_present(&paths.models_dir) {
-                                push_ui_snapshot(&app_handle, &snap);
+                                push_ui_snapshot(&ui_sink, &snap);
                                 continue;
                             }
                         }
@@ -1059,11 +1347,26 @@ fn run_orchestrator(
                 }
             }
 
+            #[cfg(target_os = "windows")]
+            OrchestratorEvent::ChildUiDisconnected => {
+                if let Some(cap) = mic_test_capture.take() {
+                    cap.stop();
+                    meter_pump.set_test_active(false);
+                    bridge.mic_test_level().set(0.0);
+                    snap.mic_test_active = false;
+                    snapshot_dirty = true;
+                }
+            }
+
             OrchestratorEvent::Asr(asr_ev) => match asr_ev {
                 AsrWorkerEvent::ModelsState(state) => {
                     snap.models_state = state;
                     snap.model_statuses = collect_model_statuses(&paths.models_dir);
                     snapshot_dirty = true;
+                }
+                AsrWorkerEvent::ModelsEvicted => {
+                    #[cfg(target_os = "windows")]
+                    let _ = winflow_win32::memory::trim_working_set();
                 }
                 AsrWorkerEvent::Partial { session_id, text } => {
                     if session_id.get() == active_asr_session_id.load(Ordering::Acquire) {
@@ -1133,7 +1436,7 @@ fn run_orchestrator(
                         title: "Copied to clipboard".to_owned(),
                         detail: reason,
                     };
-                    prev_hud_visible = update_hud(&hud_handle, &bridge, pres, prev_hud_visible);
+                    prev_hud_visible = update_hud(&hud_sink, &bridge, pres, prev_hud_visible);
                     timer.schedule(elapsed_ms(epoch).saturating_add(snap.settings.toast_duration_ms));
                 }
             }
@@ -1157,7 +1460,12 @@ fn run_orchestrator(
             OrchestratorEvent::UpdaterWake | OrchestratorEvent::UpdaterProgressTick => {
                 if updater.poll() {
                     snap.update = updater.state().clone();
-                    bridge.update_progress().set(snap.update.progress_ratio());
+                    let frac = snap.update.progress_ratio();
+                    bridge.update_progress().set(frac);
+                    #[cfg(target_os = "windows")]
+                    if let UiSink::Ipc(host) = &ui_sink {
+                        host.push_telemetry(None, None, Some(frac));
+                    }
                     snapshot_dirty = true;
                 }
                 update_ticker.set_active(updater.is_downloading());
@@ -1177,6 +1485,15 @@ fn run_orchestrator(
                 snap.download_speed_bps = speed_bps;
                 snap.model_statuses = model_statuses;
                 snap.download_file_phases = file_phases;
+                #[cfg(target_os = "windows")]
+                if let UiSink::Ipc(host) = &ui_sink {
+                    let dl_frac = if total_bytes == 0 {
+                        1.0
+                    } else {
+                        (bytes_done as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                    };
+                    host.push_telemetry(None, Some(dl_frac), None);
+                }
                 snapshot_dirty = true;
             }
 
@@ -1198,9 +1515,10 @@ fn run_orchestrator(
                 if ok {
                     snap.download_bytes_done = snap.download_bytes_total;
                     if let Some(engine) = &asr {
-                        engine.send(AsrCommand::EnsureModels {
+                        engine.send(AsrCommand::PrepareModels {
                             models_dir: paths.models_dir.clone(),
                             low_ram_mode: snap.settings.low_ram_mode,
+                            idle_unload_secs: snap.settings.idle_unload_secs,
                         });
                     }
                 }
@@ -1227,6 +1545,8 @@ fn run_orchestrator(
                         hinglish_script: *hinglish_script,
                         auto_lid: *auto_lid,
                         context_phrases: context_phrases.clone(),
+                        enabled_languages: snap.settings.enabled_languages.clone(),
+                        explicit_lang: snap.settings.selected_extra_language.clone(),
                     });
                 }
                 active_asr_session_id.store(session_id, Ordering::Release);
@@ -1280,7 +1600,7 @@ fn run_orchestrator(
                             for fail_eff in fail_effects {
                                 if let MachineEffect::HudChanged(pres) = fail_eff {
                                     prev_hud_visible = update_hud(
-                                        &hud_handle,
+                                        &hud_sink,
                                         &bridge,
                                         pres,
                                         prev_hud_visible,
@@ -1346,7 +1666,7 @@ fn run_orchestrator(
                     snapshot_dirty = true;
                 }
                 MachineEffect::HudChanged(pres) => {
-                    prev_hud_visible = update_hud(&hud_handle, &bridge, pres, prev_hud_visible);
+                    prev_hud_visible = update_hud(&hud_sink, &bridge, pres, prev_hud_visible);
                 }
                 MachineEffect::ScheduleWakeAt(due_ms) => {
                     timer.schedule(due_ms);
@@ -1366,14 +1686,14 @@ fn run_orchestrator(
         }
 
         if snapshot_dirty {
-            push_ui_snapshot(&app_handle, &snap);
+            push_ui_snapshot(&ui_sink, &snap);
         }
 
         if let Some(attempt) = updater.pending_quit_consent() {
             if machine.is_busy() || snap.downloading_models {
                 updater.defer_quit(attempt);
                 snap.update = updater.state().clone();
-                push_ui_snapshot(&app_handle, &snap);
+                push_ui_snapshot(&ui_sink, &snap);
             } else {
                 // Flush persistent JSON state and stop active hooks/audio/tray cleanly before
                 // handing off to `--apply-update --relaunch`.
@@ -1397,18 +1717,26 @@ fn run_orchestrator(
                 updater.approve_quit(attempt);
                 let _ = updater.poll();
                 snap.update = updater.state().clone();
-                push_ui_snapshot(&app_handle, &snap);
+                push_ui_snapshot(&ui_sink, &snap);
             }
         }
 
         if updater.take_handoff_quit() {
             drop(lock_unpoisoned(&tray_slot).take());
-            app_handle.quit();
+            match &ui_sink {
+                #[cfg(target_os = "windows")]
+                UiSink::Ipc(host) => host.shutdown(),
+                UiSink::RuneApp(app_handle) => app_handle.quit(),
+            }
             break;
         }
     }
 
     // Orderly teardown on quit.
+    #[cfg(target_os = "windows")]
+    if let UiSink::Ipc(host) = &ui_sink {
+        host.shutdown();
+    }
     update_ticker.shutdown();
     updater.shutdown();
     meter_pump.shutdown();
@@ -1531,7 +1859,7 @@ fn run_win32_worker(rx: Receiver<Win32Job>, orch_tx: Sender<OrchestratorEvent>) 
 }
 
 pub(crate) fn collect_model_statuses(models_dir: &Path) -> Vec<ModelFileStatus> {
-    REQUIRED_ARTIFACTS
+    let mut out: Vec<ModelFileStatus> = REQUIRED_ARTIFACTS
         .iter()
         .map(|item| {
             let size_bytes = models_dir
@@ -1540,18 +1868,39 @@ pub(crate) fn collect_model_statuses(models_dir: &Path) -> Vec<ModelFileStatus> 
                 .map(|m| m.len())
                 .unwrap_or(0);
             ModelFileStatus {
-                id: item.id,
-                unpacked_filename: item.unpacked_filename,
+                id: item.id.to_owned(),
+                unpacked_filename: item.unpacked_filename.to_owned(),
                 compressed_bytes: item.compressed_bytes,
                 present: size_bytes > 0,
                 size_bytes,
             }
         })
-        .collect()
+        .collect();
+
+    for pack in ALL_PACK_ARTIFACTS {
+        if out.iter().any(|existing| existing.id == pack.id) {
+            continue;
+        }
+        let size_bytes = models_dir
+            .join(pack.unpacked_filename)
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if size_bytes > 0 {
+            out.push(ModelFileStatus {
+                id: pack.id.to_owned(),
+                unpacked_filename: pack.unpacked_filename.to_owned(),
+                compressed_bytes: pack.compressed_bytes,
+                present: true,
+                size_bytes,
+            });
+        }
+    }
+    out
 }
 
 fn update_hud(
-    hud_handle: &OverlayHandle<HudState>,
+    hud_sink: &HudSink,
     bridge: &AppBridge,
     pres: HudPresentation,
     was_visible: bool,
@@ -1565,24 +1914,40 @@ fn update_hud(
     bridge.hud_caption().set(caption);
 
     let should_show = !matches!(pres, HudPresentation::Hidden);
-    hud_handle.update_urgent(move |hud, _| {
-        hud.presentation = pres;
-    });
+    match hud_sink {
+        #[cfg(target_os = "windows")]
+        HudSink::Win32(win32_hud) => {
+            win32_hud.set_presentation(pres);
+        }
+        HudSink::RuneOverlay(hud_handle) => {
+            hud_handle.update_urgent(move |hud, _| {
+                hud.presentation = pres;
+            });
 
-    if should_show && !was_visible {
-        hud_handle.show();
-    } else if !should_show && was_visible {
-        hud_handle.fade_out(Duration::from_millis(160));
+            if should_show && !was_visible {
+                hud_handle.show();
+            } else if !should_show && was_visible {
+                hud_handle.fade_out(Duration::from_millis(160));
+            }
+        }
     }
     should_show
 }
 
-fn apply_hud_edge(hud_handle: &OverlayHandle<HudState>, pos: HudPosition) {
-    let edge = match pos {
-        HudPosition::BottomCenter => ScreenEdge::Bottom,
-        HudPosition::TopCenter => ScreenEdge::Top,
-    };
-    hud_handle.set_edge(edge);
+fn apply_hud_edge(hud_sink: &HudSink, pos: HudPosition) {
+    match hud_sink {
+        #[cfg(target_os = "windows")]
+        HudSink::Win32(win32_hud) => {
+            win32_hud.set_edge(pos);
+        }
+        HudSink::RuneOverlay(hud_handle) => {
+            let edge = match pos {
+                HudPosition::BottomCenter => ScreenEdge::Bottom,
+                HudPosition::TopCenter => ScreenEdge::Top,
+            };
+            hud_handle.set_edge(edge);
+        }
+    }
 }
 
 fn sync_tray(tray_slot: &Arc<Mutex<Option<Tray>>>, language: LanguageMode, listening: bool) {
@@ -1594,11 +1959,17 @@ fn sync_tray(tray_slot: &Arc<Mutex<Option<Tray>>>, language: LanguageMode, liste
     }
 }
 
-fn push_ui_snapshot(app_handle: &AppHandle<DashboardState>, snap: &UiSnapshot) {
-    let next = snap.clone();
-    app_handle.update(move |ui, tx| {
-        ui.apply_snapshot(next, tx);
-    });
+fn push_ui_snapshot(ui_sink: &UiSink, snap: &UiSnapshot) {
+    match ui_sink {
+        #[cfg(target_os = "windows")]
+        UiSink::Ipc(host) => host.push_snapshot(snap),
+        UiSink::RuneApp(app_handle) => {
+            let next = snap.clone();
+            app_handle.update(move |ui, tx| {
+                ui.apply_snapshot(next, tx);
+            });
+        }
+    }
 }
 
 fn elapsed_ms(epoch: Instant) -> u64 {

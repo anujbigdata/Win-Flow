@@ -7,6 +7,7 @@ description = "WASAPI microphone capture and 16 kHz mono resampling pipeline for
 
 [dependencies]
 rune = { workspace = true }
+serde = { workspace = true }
 tinyasr = { workspace = true }
 
 [lints]

@@ -21,7 +21,13 @@ pub mod caps_hook;
 #[cfg(target_os = "windows")]
 pub mod focus;
 #[cfg(target_os = "windows")]
+pub mod hud_pill;
+#[cfg(target_os = "windows")]
 pub mod inject;
+#[cfg(target_os = "windows")]
+pub mod memory;
+#[cfg(target_os = "windows")]
+pub mod pipe;
 
 use winflow_core::CapsLockMode;
 

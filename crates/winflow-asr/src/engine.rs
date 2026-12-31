@@ -2,15 +2,19 @@
 //! Hinglish active together), streaming partials, second-pass re-decoding, TinyPar paragraphing,
 //! context biasing, and VAD-gated TinyLID routing.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use tinyasr::{DEFAULT_BEAM, Event, Models, Options, Session, Transcription, Word, lid};
-use winflow_core::{DurationMs, HinglishScript, LanguageMode, SessionId};
+use serde::{Deserialize, Serialize};
+use tinyasr::{DEFAULT_BEAM, Event, Models, Options, Session, TinyPar, Transcription, Vad, Word, lid};
+use winflow_core::{DurationMs, HinglishScript, LanguageMode, SessionId, default_enabled_languages};
 
 use crate::catalog::{ModelPaths, core_and_any_pack_present, missing_artifacts};
+use crate::catalog_all::{CatalogLanguage, catalog_language_by_code, is_pack_installed, pack_by_id};
 use crate::postprocess::{format_transcript, join_words};
 
 const MAX_AUTO_AUDIO_SAMPLES: usize = tinyasr::SAMPLE_RATE as usize * 90;
@@ -24,9 +28,9 @@ const SEGMENT_MERGE_GAP_SAMPLES: usize = tinyasr::SAMPLE_RATE as usize / 2; // 5
 const MIN_SEGMENT_SAMPLES: usize = (tinyasr::SAMPLE_RATE as usize * 15) / 100; // 150 ms
 
 /// Current residency status of the selective offline TinyASR models.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelsLoadState {
-    Missing { missing_files: Vec<&'static str> },
+    Missing { missing_files: Vec<String> },
     Loading,
     Ready { models_dir: PathBuf },
     Error(String),
@@ -35,16 +39,32 @@ pub enum ModelsLoadState {
 /// Commands dispatched to the background ASR worker thread.
 #[derive(Clone, Debug)]
 pub enum AsrCommand {
+    /// Registers the models directory cleanly on disk without loading weights until dictation starts.
+    PrepareModels {
+        models_dir: PathBuf,
+        low_ram_mode: bool,
+        idle_unload_secs: u64,
+    },
+    /// Updates runtime RAM/eviction tuning without forcing an immediate load or unload.
+    UpdateConfig {
+        low_ram_mode: bool,
+        idle_unload_secs: u64,
+    },
+    /// Eagerly loads active models immediately (used by tests and memory benchmarks).
     EnsureModels {
         models_dir: PathBuf,
         low_ram_mode: bool,
     },
+    /// Immediately releases loaded weights while preserving lazy readiness for the next session.
+    UnloadModels,
     StartSession {
         session_id: SessionId,
         language: LanguageMode,
         hinglish_script: HinglishScript,
         auto_lid: bool,
         context_phrases: Vec<String>,
+        enabled_languages: Vec<String>,
+        explicit_lang: Option<String>,
     },
     PushAudio {
         session_id: SessionId,
@@ -63,6 +83,8 @@ pub enum AsrCommand {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AsrWorkerEvent {
     ModelsState(ModelsLoadState),
+    /// Emitted after idle timeout or explicit unload once all TinyASR weights have been dropped.
+    ModelsEvicted,
     Partial {
         session_id: SessionId,
         text: String,
@@ -130,103 +152,157 @@ impl Drop for AsrEngine {
     }
 }
 
+#[derive(Clone, Debug)]
+struct PreparedModelsConfig {
+    models_dir: PathBuf,
+    low_ram_mode: bool,
+    idle_unload_secs: u64,
+}
+
 struct LoadedModels {
     models_dir: PathBuf,
     low_ram_mode: bool,
-    en: Option<Models>,
-    hi: Option<Models>,
+    vad: Option<Arc<Vad>>,
+    para: Option<Arc<TinyPar>>,
+    packs: HashMap<String, Models>,
     lid: Option<lid::Model>,
 }
 
 impl LoadedModels {
+    fn new_lazy(models_dir: &Path, low_ram_mode: bool) -> Result<Self, String> {
+        ensure_core_present(models_dir)?;
+        Ok(Self {
+            models_dir: models_dir.to_path_buf(),
+            low_ram_mode,
+            vad: None,
+            para: None,
+            packs: HashMap::new(),
+            lid: None,
+        })
+    }
+
     fn load(models_dir: &Path, low_ram_mode: bool) -> Result<Self, String> {
-        if !core_and_any_pack_present(models_dir) {
-            let missing = missing_artifacts(models_dir)
-                .into_iter()
-                .map(|a| a.unpacked_filename)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!("Missing core speech model files: {missing}"));
+        let mut loaded = Self::new_lazy(models_dir, low_ram_mode)?;
+        if low_ram_mode {
+            return Ok(loaded);
         }
 
         let paths = ModelPaths::from_dir(models_dir);
         let threads = inference_threads();
+        loaded.ensure_shared_core(&paths)?;
 
-        let en = if !low_ram_mode && paths.en_asr.is_file() {
-            Some(load_asr_pack(&paths.en_asr, &paths, threads)?)
-        } else {
-            None
-        };
-        let hi = if !low_ram_mode && paths.hi_asr.is_file() {
-            Some(load_asr_pack(&paths.hi_asr, &paths, threads)?)
-        } else {
-            None
-        };
+        if paths.en_asr.is_file() {
+            loaded.load_pack("asr-en", threads)?;
+        }
+        if paths.hi_asr.is_file() {
+            loaded.load_pack("asr-hi", threads)?;
+        }
+        if loaded.en().is_some() && loaded.hi().is_some() {
+            loaded.ensure_lid(&paths, threads)?;
+        }
 
-        let lid = if paths.lid.is_file() {
-            let mut lid_model =
-                lid::Model::from_file(&paths.lid).map_err(|e| format!("tinylid load failed: {e}"))?;
-            let vad_bytes =
-                std::fs::read(&paths.vad).map_err(|e| format!("vad read failed: {e}"))?;
-            lid_model
-                .set_vad(&vad_bytes)
-                .map_err(|e| format!("tinylid VAD failed: {e}"))?;
-            lid_model.set_threads(threads);
-            Some(lid_model)
-        } else {
-            None
-        };
-
-        Ok(Self {
-            models_dir: models_dir.to_path_buf(),
-            low_ram_mode,
-            en,
-            hi,
-            lid,
-        })
+        Ok(loaded)
     }
 
-    fn ensure_pack(&mut self, language: LanguageMode) -> Result<(), String> {
+    fn en(&self) -> Option<&Models> {
+        self.packs.get("asr-en")
+    }
+
+    fn hi(&self) -> Option<&Models> {
+        self.packs.get("asr-hi")
+    }
+
+    fn ensure_shared_core(&mut self, paths: &ModelPaths) -> Result<(), String> {
+        if self.vad.is_none() {
+            let vad = tinyasr::load_shared_vad(&paths.vad)
+                .map_err(|e| format!("VAD load failed: {e}"))?;
+            self.vad = Some(vad);
+        }
+        if self.para.is_none() && paths.para.is_file() {
+            let para = tinyasr::load_shared_para(&paths.para)
+                .map_err(|e| format!("tinypar load failed: {e}"))?;
+            self.para = para;
+        }
+        Ok(())
+    }
+
+    fn load_pack(&mut self, pack_id: &str, threads: usize) -> Result<(), String> {
+        if self.packs.contains_key(pack_id) {
+            return Ok(());
+        }
+        let paths = ModelPaths::from_dir(&self.models_dir);
+        self.ensure_shared_core(&paths)?;
+
+        let artifact = pack_by_id(pack_id)
+            .ok_or_else(|| format!("Unknown speech model pack '{pack_id}'"))?;
+        let asr_path = self.models_dir.join(artifact.unpacked_filename);
+        if !asr_path.is_file() {
+            return Err(format!(
+                "Language pack ({}) is missing — download it in Languages.",
+                artifact.unpacked_filename
+            ));
+        }
+
+        let vad = self
+            .vad
+            .as_ref()
+            .ok_or_else(|| "VAD not initialized".to_owned())?;
+        let mut models = load_asr_pack(&asr_path, vad, self.para.clone(), threads)?;
+        if let Some(existing) = self.packs.values().next() {
+            models.share_threads_from(existing);
+        }
+        self.packs.insert(pack_id.to_owned(), models);
+        Ok(())
+    }
+
+    fn ensure_lid(&mut self, paths: &ModelPaths, threads: usize) -> Result<(), String> {
+        if self.lid.is_some() || !paths.lid.is_file() {
+            return Ok(());
+        }
+        let vad = self
+            .vad
+            .as_ref()
+            .ok_or_else(|| "VAD not initialized".to_owned())?;
+        let mut lid_model =
+            lid::Model::from_file(&paths.lid).map_err(|e| format!("tinylid load failed: {e}"))?;
+        lid_model.set_shared_vad(Arc::clone(vad));
+        lid_model.set_threads(threads);
+        self.lid = Some(lid_model);
+        Ok(())
+    }
+
+    fn ensure_legacy_pack(&mut self, language: LanguageMode) -> Result<(), String> {
         let paths = ModelPaths::from_dir(&self.models_dir);
         let threads = inference_threads();
+        self.ensure_shared_core(&paths)?;
+
         match language {
             LanguageMode::English => {
                 if self.low_ram_mode {
-                    self.hi = None;
+                    self.packs.retain(|k, _| k == "asr-en");
+                    self.lid = None;
                 }
-                if self.en.is_none() {
-                    if !paths.en_asr.is_file() {
-                        return Err(
-                            "English model (en-ru-uk.tzf) is missing — download it in Languages."
-                                .to_owned(),
-                        );
-                    }
-                    self.en = Some(load_asr_pack(&paths.en_asr, &paths, threads)?);
-                }
+                self.load_pack("asr-en", threads)?;
             }
             LanguageMode::Hindi | LanguageMode::Hinglish => {
                 if self.low_ram_mode {
-                    self.en = None;
+                    self.packs.retain(|k, _| k == "asr-hi");
+                    self.lid = None;
                 }
-                if self.hi.is_none() {
-                    if !paths.hi_asr.is_file() {
-                        return Err(
-                            "Hindi/Hinglish model (hi-mr-ur.tzf) is missing — download it in Languages."
-                                .to_owned(),
-                        );
-                    }
-                    self.hi = Some(load_asr_pack(&paths.hi_asr, &paths, threads)?);
-                }
+                self.load_pack("asr-hi", threads)?;
             }
             LanguageMode::Auto => {
-                if self.hi.is_none() && paths.hi_asr.is_file() {
-                    self.hi = Some(load_asr_pack(&paths.hi_asr, &paths, threads)?);
+                if paths.hi_asr.is_file() {
+                    self.load_pack("asr-hi", threads)?;
                 }
-                if self.en.is_none() && paths.en_asr.is_file() {
-                    self.en = Some(load_asr_pack(&paths.en_asr, &paths, threads)?);
+                if paths.en_asr.is_file() {
+                    self.load_pack("asr-en", threads)?;
                 }
-                if self.hi.is_none() && self.en.is_none() {
+                if self.hi().is_none() && self.en().is_none() {
                     return Err("No downloaded language packs found on disk.".to_owned());
+                }
+                if self.en().is_some() && self.hi().is_some() {
+                    self.ensure_lid(&paths, threads)?;
                 }
             }
         }
@@ -234,12 +310,26 @@ impl LoadedModels {
     }
 }
 
-fn load_asr_pack(asr_path: &Path, paths: &ModelPaths, threads: usize) -> Result<Models, String> {
-    let mut models =
-        Models::load_file(asr_path, &paths.vad).map_err(|e| format!("ASR load failed: {e}"))?;
-    models
-        .set_para_file(Some(&paths.para))
-        .map_err(|e| format!("tinypar load failed: {e}"))?;
+fn ensure_core_present(models_dir: &Path) -> Result<(), String> {
+    if !core_and_any_pack_present(models_dir) {
+        let missing = missing_artifacts(models_dir)
+            .into_iter()
+            .map(|a| a.unpacked_filename)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!("Missing core speech model files: {missing}"));
+    }
+    Ok(())
+}
+
+fn load_asr_pack(
+    asr_path: &Path,
+    vad: &Arc<Vad>,
+    para: Option<Arc<TinyPar>>,
+    threads: usize,
+) -> Result<Models, String> {
+    let mut models = Models::load_file_shared(asr_path, Arc::clone(vad), para)
+        .map_err(|e| format!("ASR load failed: {e}"))?;
     models.set_threads(threads);
     Ok(models)
 }
@@ -257,20 +347,30 @@ struct SessionRequest {
     hinglish_script: HinglishScript,
     auto_lid: bool,
     context_phrases: Vec<String>,
+    enabled_languages: Vec<String>,
+    explicit_lang: Option<String>,
 }
 
 enum SessionLoopExit {
     Idle,
     StartNext(SessionRequest),
+    PrepareModels {
+        models_dir: PathBuf,
+        low_ram_mode: bool,
+        idle_unload_secs: u64,
+    },
     ReloadModels {
         models_dir: PathBuf,
         low_ram_mode: bool,
     },
+    UnloadModels,
     Shutdown,
 }
 
 fn worker_loop(cmd_rx: Receiver<AsrCommand>, emit: Box<dyn Fn(AsrWorkerEvent) + Send>) {
+    let mut prepared_cfg: Option<PreparedModelsConfig> = None;
     let mut loaded: Option<LoadedModels> = None;
+    let mut last_active_at: Option<Instant> = None;
     let mut pending_start: Option<SessionRequest> = None;
 
     loop {
@@ -281,6 +381,30 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, emit: Box<dyn Fn(AsrWorkerEvent) + 
                 hinglish_script: req.hinglish_script,
                 auto_lid: req.auto_lid,
                 context_phrases: req.context_phrases,
+                enabled_languages: req.enabled_languages,
+                explicit_lang: req.explicit_lang,
+            }
+        } else if let (Some(_), Some(cfg), Some(active_at)) =
+            (loaded.as_ref(), prepared_cfg.as_ref(), last_active_at)
+            && cfg.idle_unload_secs > 0
+        {
+            let ttl = Duration::from_secs(cfg.idle_unload_secs);
+            let remaining = ttl.saturating_sub(active_at.elapsed());
+            if remaining.is_zero() {
+                loaded = None;
+                last_active_at = None;
+                emit(AsrWorkerEvent::ModelsEvicted);
+                continue;
+            }
+            match cmd_rx.recv_timeout(remaining) {
+                Ok(cmd) => cmd,
+                Err(RecvTimeoutError::Timeout) => {
+                    loaded = None;
+                    last_active_at = None;
+                    emit(AsrWorkerEvent::ModelsEvicted);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         } else {
             match cmd_rx.recv() {
@@ -291,11 +415,48 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, emit: Box<dyn Fn(AsrWorkerEvent) + 
 
         match next_cmd {
             AsrCommand::Shutdown => break,
+            AsrCommand::PrepareModels {
+                models_dir,
+                low_ram_mode,
+                idle_unload_secs,
+            } => {
+                if apply_prepare_models(
+                    &models_dir,
+                    low_ram_mode,
+                    idle_unload_secs,
+                    &mut prepared_cfg,
+                    &mut loaded,
+                    &*emit,
+                ) {
+                    last_active_at = loaded.as_ref().map(|_| Instant::now());
+                } else {
+                    last_active_at = None;
+                }
+            }
+            AsrCommand::UpdateConfig {
+                low_ram_mode,
+                idle_unload_secs,
+            } => {
+                if let Some(cfg) = prepared_cfg.as_mut() {
+                    cfg.low_ram_mode = low_ram_mode;
+                    cfg.idle_unload_secs = idle_unload_secs;
+                }
+                if let Some(store) = loaded.as_mut() {
+                    store.low_ram_mode = low_ram_mode;
+                }
+            }
             AsrCommand::EnsureModels {
                 models_dir,
                 low_ram_mode,
             } => {
                 loaded = load_models_with_events(&models_dir, low_ram_mode, &*emit);
+                last_active_at = loaded.as_ref().map(|_| Instant::now());
+            }
+            AsrCommand::UnloadModels => {
+                if loaded.take().is_some() {
+                    last_active_at = None;
+                    emit(AsrWorkerEvent::ModelsEvicted);
+                }
             }
             AsrCommand::StartSession {
                 session_id,
@@ -303,24 +464,63 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, emit: Box<dyn Fn(AsrWorkerEvent) + 
                 hinglish_script,
                 auto_lid,
                 context_phrases,
+                enabled_languages,
+                explicit_lang,
             } => {
-                let req = SessionRequest {
+                let mut req = Some(SessionRequest {
                     session_id,
                     language,
                     hinglish_script,
                     auto_lid,
                     context_phrases,
-                };
-                match run_session_orchestrated(&mut loaded, &req, &cmd_rx, &*emit) {
-                    SessionLoopExit::Idle => {}
-                    SessionLoopExit::StartNext(next_req) => pending_start = Some(next_req),
-                    SessionLoopExit::ReloadModels {
-                        models_dir,
-                        low_ram_mode,
-                    } => {
-                        loaded = load_models_with_events(&models_dir, low_ram_mode, &*emit);
+                    enabled_languages,
+                    explicit_lang,
+                });
+                while let Some(current_req) = req.take() {
+                    match run_session_orchestrated(
+                        &mut loaded,
+                        prepared_cfg.as_ref(),
+                        &current_req,
+                        &cmd_rx,
+                        &*emit,
+                    ) {
+                        SessionLoopExit::Idle => {
+                            last_active_at = loaded.as_ref().map(|_| Instant::now());
+                        }
+                        SessionLoopExit::StartNext(next_req) => {
+                            pending_start = Some(next_req);
+                            last_active_at = loaded.as_ref().map(|_| Instant::now());
+                        }
+                        SessionLoopExit::PrepareModels {
+                            models_dir,
+                            low_ram_mode,
+                            idle_unload_secs,
+                        } => {
+                            apply_prepare_models(
+                                &models_dir,
+                                low_ram_mode,
+                                idle_unload_secs,
+                                &mut prepared_cfg,
+                                &mut loaded,
+                                &*emit,
+                            );
+                            last_active_at = loaded.as_ref().map(|_| Instant::now());
+                        }
+                        SessionLoopExit::ReloadModels {
+                            models_dir,
+                            low_ram_mode,
+                        } => {
+                            loaded = load_models_with_events(&models_dir, low_ram_mode, &*emit);
+                            last_active_at = loaded.as_ref().map(|_| Instant::now());
+                        }
+                        SessionLoopExit::UnloadModels => {
+                            if loaded.take().is_some() {
+                                emit(AsrWorkerEvent::ModelsEvicted);
+                            }
+                            last_active_at = None;
+                        }
+                        SessionLoopExit::Shutdown => return,
                     }
-                    SessionLoopExit::Shutdown => break,
                 }
             }
             AsrCommand::PushAudio { .. }
@@ -328,6 +528,49 @@ fn worker_loop(cmd_rx: Receiver<AsrCommand>, emit: Box<dyn Fn(AsrWorkerEvent) + 
             | AsrCommand::CancelSession { .. } => {}
         }
     }
+}
+
+fn apply_prepare_models(
+    models_dir: &Path,
+    low_ram_mode: bool,
+    idle_unload_secs: u64,
+    prepared_cfg: &mut Option<PreparedModelsConfig>,
+    loaded: &mut Option<LoadedModels>,
+    emit: &(dyn Fn(AsrWorkerEvent) + Send),
+) -> bool {
+    if !core_and_any_pack_present(models_dir) {
+        *prepared_cfg = None;
+        if loaded.take().is_some() {
+            emit(AsrWorkerEvent::ModelsEvicted);
+        }
+        let missing_files = missing_artifacts(models_dir)
+            .into_iter()
+            .map(|a| a.unpacked_filename.to_owned())
+            .collect();
+        emit(AsrWorkerEvent::ModelsState(ModelsLoadState::Missing {
+            missing_files,
+        }));
+        return false;
+    }
+
+    if let Some(store) = loaded.as_mut() {
+        if store.models_dir != models_dir {
+            *loaded = None;
+            emit(AsrWorkerEvent::ModelsEvicted);
+        } else {
+            store.low_ram_mode = low_ram_mode;
+        }
+    }
+
+    *prepared_cfg = Some(PreparedModelsConfig {
+        models_dir: models_dir.to_path_buf(),
+        low_ram_mode,
+        idle_unload_secs,
+    });
+    emit(AsrWorkerEvent::ModelsState(ModelsLoadState::Ready {
+        models_dir: models_dir.to_path_buf(),
+    }));
+    true
 }
 
 fn load_models_with_events(
@@ -338,7 +581,7 @@ fn load_models_with_events(
     if !core_and_any_pack_present(models_dir) {
         let missing_files = missing_artifacts(models_dir)
             .into_iter()
-            .map(|a| a.unpacked_filename)
+            .map(|a| a.unpacked_filename.to_owned())
             .collect();
         emit(AsrWorkerEvent::ModelsState(ModelsLoadState::Missing {
             missing_files,
@@ -361,12 +604,96 @@ fn load_models_with_events(
     }
 }
 
+#[derive(Clone, Debug)]
+struct ActiveRoute {
+    pack_id: &'static str,
+    asr_code: String,
+    lid_code: &'static str,
+    ui_code: &'static str,
+}
+
+fn resolve_model_lang_code(models: &Models, desired: &str) -> String {
+    let available = models.langs();
+    if let Some(exact) = available.iter().find(|c| c.eq_ignore_ascii_case(desired)) {
+        return (*exact).to_owned();
+    }
+    let desired_base = desired.split(['-', '_']).next().unwrap_or(desired);
+    if let Some(base_hit) = available.iter().find(|c| {
+        c.split(['-', '_'])
+            .next()
+            .is_some_and(|b| b.eq_ignore_ascii_case(desired_base))
+    }) {
+        return (*base_hit).to_owned();
+    }
+    if desired_base.eq_ignore_ascii_case("no")
+        && let Some(nb_hit) = available
+            .iter()
+            .find(|c| matches!(c.to_ascii_lowercase().as_str(), "nb" | "nn" | "no"))
+    {
+        return (*nb_hit).to_owned();
+    }
+    desired.to_owned()
+}
+
+fn collect_installed_auto_routes(
+    models_dir: &Path,
+    enabled: &[String],
+) -> Vec<&'static CatalogLanguage> {
+    let source: Vec<String> = if enabled.is_empty() {
+        default_enabled_languages()
+    } else {
+        enabled.to_vec()
+    };
+    let mut out: Vec<&'static CatalogLanguage> = Vec::new();
+    for code in &source {
+        if let Some(cat) = catalog_language_by_code(code)
+            && is_pack_installed(models_dir, cat.pack_id)
+            && !out.iter().any(|existing| existing.code == cat.code)
+        {
+            out.push(cat);
+        }
+    }
+    // If none of `enabled` are downloaded yet, still use whatever pack is present on disk.
+    if out.is_empty() {
+        for cat in crate::catalog_all::ALL_CATALOG_LANGUAGES {
+            if is_pack_installed(models_dir, cat.pack_id) {
+                out.push(cat);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn is_only_default_three_packs(routes: &[&'static CatalogLanguage]) -> bool {
+    !routes.is_empty()
+        && routes
+            .iter()
+            .all(|r| matches!(r.pack_id, "asr-en" | "asr-hi") && matches!(r.code, "en" | "hi-Deva" | "hi"))
+}
+
 fn run_session_orchestrated(
     loaded: &mut Option<LoadedModels>,
+    prepared_cfg: Option<&PreparedModelsConfig>,
     req: &SessionRequest,
     cmd_rx: &Receiver<AsrCommand>,
     emit: &(dyn Fn(AsrWorkerEvent) + Send),
 ) -> SessionLoopExit {
+    if loaded.is_none()
+        && let Some(cfg) = prepared_cfg
+    {
+        match LoadedModels::new_lazy(&cfg.models_dir, cfg.low_ram_mode) {
+            Ok(lazy_store) => *loaded = Some(lazy_store),
+            Err(err) => {
+                emit(AsrWorkerEvent::Failed {
+                    session_id: req.session_id,
+                    message: err,
+                });
+                return SessionLoopExit::Idle;
+            }
+        }
+    }
+
     let Some(store) = loaded.as_mut() else {
         emit(AsrWorkerEvent::Failed {
             session_id: req.session_id,
@@ -375,7 +702,53 @@ fn run_session_orchestrated(
         return SessionLoopExit::Idle;
     };
 
-    if let Err(err) = store.ensure_pack(req.language) {
+    // Explicit language override outside/within defaults (zero LID overhead).
+    if let Some(code) = req.explicit_lang.as_deref()
+        && let Some(cat) = catalog_language_by_code(code)
+    {
+        if store.low_ram_mode {
+            store.packs.retain(|k, _| k == cat.pack_id);
+            store.lid = None;
+        }
+        if let Err(err) = store.load_pack(cat.pack_id, inference_threads()) {
+            emit(AsrWorkerEvent::Failed {
+                session_id: req.session_id,
+                message: err,
+            });
+            return SessionLoopExit::Idle;
+        }
+        let Some(models) = store.packs.get(cat.pack_id) else {
+            return SessionLoopExit::Idle;
+        };
+        let asr_code = resolve_model_lang_code(models, cat.asr_code);
+        let mut audio_buf: Vec<f32> = Vec::new();
+        let started_at = Instant::now();
+        return match run_single_model_session(
+            store,
+            models,
+            None,
+            &[],
+            &asr_code,
+            req,
+            &mut audio_buf,
+            started_at,
+            cmd_rx,
+            emit,
+        ) {
+            SingleSessionOutcome::Exit(exit) => exit,
+            SingleSessionOutcome::SwitchLiveTo(_) => SessionLoopExit::Idle,
+        };
+    }
+
+    // Dynamic multi-language Auto routing when additional languages (ta, mr, fr, ru, ...) are enabled.
+    if req.language == LanguageMode::Auto {
+        let active_cats = collect_installed_auto_routes(&store.models_dir, &req.enabled_languages);
+        if !active_cats.is_empty() && !is_only_default_three_packs(&active_cats) {
+            return run_multilang_auto_orchestrated(store, &active_cats, req, cmd_rx, emit);
+        }
+    }
+
+    if let Err(err) = store.ensure_legacy_pack(req.language) {
         emit(AsrWorkerEvent::Failed {
             session_id: req.session_id,
             message: err,
@@ -384,13 +757,13 @@ fn run_session_orchestrated(
     }
 
     let (initial_lang_code, initial_models) = match req.language {
-        LanguageMode::English => ("en", store.en.as_ref()),
-        LanguageMode::Hindi => ("hi-Deva", store.hi.as_ref()),
-        LanguageMode::Hinglish => ("hi", store.hi.as_ref()),
+        LanguageMode::English => ("en", store.en()),
+        LanguageMode::Hindi => ("hi-Deva", store.hi()),
+        LanguageMode::Hinglish => ("hi", store.hi()),
         // Auto defaults live stream to `hi` when available, else falls back to English-only pack.
-        LanguageMode::Auto => match store.hi.as_ref() {
+        LanguageMode::Auto => match store.hi() {
             Some(hi) => ("hi", Some(hi)),
-            None => ("en", store.en.as_ref()),
+            None => ("en", store.en()),
         },
     };
     let Some(initial_models) = initial_models else {
@@ -403,8 +776,8 @@ fn run_session_orchestrated(
 
     let allow_early_lid = matches!(req.language, LanguageMode::Auto | LanguageMode::Hinglish)
         && req.auto_lid
-        && store.en.is_some()
-        && store.hi.is_some()
+        && store.en().is_some()
+        && store.hi().is_some()
         && store.lid.is_some();
 
     let mut audio_buf: Vec<f32> = Vec::new();
@@ -414,6 +787,7 @@ fn run_session_orchestrated(
         store,
         initial_models,
         store.lid.as_ref().filter(|_| allow_early_lid),
+        &["en", "hi"],
         initial_lang_code,
         req,
         &mut audio_buf,
@@ -424,14 +798,15 @@ fn run_session_orchestrated(
 
     match first_outcome {
         SingleSessionOutcome::Exit(exit) => exit,
-        SingleSessionOutcome::SwitchLiveToEnglish => {
-            let Some(en_models) = store.en.as_ref() else {
+        SingleSessionOutcome::SwitchLiveTo(_) => {
+            let Some(en_models) = store.en() else {
                 return SessionLoopExit::Idle;
             };
             let second_outcome = run_single_model_session(
                 store,
                 en_models,
                 None,
+                &[],
                 "en",
                 req,
                 &mut audio_buf,
@@ -441,7 +816,122 @@ fn run_session_orchestrated(
             );
             match second_outcome {
                 SingleSessionOutcome::Exit(exit) => exit,
-                SingleSessionOutcome::SwitchLiveToEnglish => SessionLoopExit::Idle,
+                SingleSessionOutcome::SwitchLiveTo(_) => SessionLoopExit::Idle,
+            }
+        }
+    }
+}
+
+fn run_multilang_auto_orchestrated(
+    store: &mut LoadedModels,
+    active_cats: &[&'static CatalogLanguage],
+    req: &SessionRequest,
+    cmd_rx: &Receiver<AsrCommand>,
+    emit: &(dyn Fn(AsrWorkerEvent) + Send),
+) -> SessionLoopExit {
+    let threads = inference_threads();
+    let paths = ModelPaths::from_dir(&store.models_dir);
+
+    for cat in active_cats {
+        if let Err(err) = store.load_pack(cat.pack_id, threads) {
+            emit(AsrWorkerEvent::Failed {
+                session_id: req.session_id,
+                message: err,
+            });
+            return SessionLoopExit::Idle;
+        }
+    }
+
+    let mut routes: Vec<ActiveRoute> = Vec::new();
+    let mut candidate_lid_codes: Vec<&'static str> = Vec::new();
+    for cat in active_cats {
+        if let Some(models) = store.packs.get(cat.pack_id) {
+            let asr_code = resolve_model_lang_code(models, cat.asr_code);
+            if !candidate_lid_codes.contains(&cat.lid_code) {
+                candidate_lid_codes.push(cat.lid_code);
+            }
+            routes.push(ActiveRoute {
+                pack_id: cat.pack_id,
+                asr_code,
+                lid_code: cat.lid_code,
+                ui_code: cat.code,
+            });
+        }
+    }
+    let Some(first_route) = routes.first().cloned() else {
+        return SessionLoopExit::Idle;
+    };
+
+    if candidate_lid_codes.len() >= 2
+        && let Err(err) = store.ensure_lid(&paths, threads)
+    {
+        emit(AsrWorkerEvent::Failed {
+            session_id: req.session_id,
+            message: err,
+        });
+        return SessionLoopExit::Idle;
+    }
+
+    // Prefer Hinglish (`hi`) or English (`en`) as initial live preview when available.
+    let initial_idx = routes
+        .iter()
+        .position(|r| r.ui_code == "hi")
+        .or_else(|| routes.iter().position(|r| r.ui_code == "en"))
+        .unwrap_or(0);
+    let active_route = routes.get(initial_idx).cloned().unwrap_or(first_route);
+    let Some(active_models) = store.packs.get(active_route.pack_id) else {
+        return SessionLoopExit::Idle;
+    };
+
+    let early_lid = store
+        .lid
+        .as_ref()
+        .filter(|_| candidate_lid_codes.len() >= 2 && req.auto_lid);
+    let mut audio_buf: Vec<f32> = Vec::new();
+    let started_at = Instant::now();
+
+    let first_outcome = run_single_model_session_with_routes(
+        store,
+        active_models,
+        early_lid,
+        &candidate_lid_codes,
+        &active_route.asr_code,
+        req,
+        Some(&routes),
+        &mut audio_buf,
+        started_at,
+        cmd_rx,
+        emit,
+    );
+
+    match first_outcome {
+        SingleSessionOutcome::Exit(exit) => exit,
+        SingleSessionOutcome::SwitchLiveTo(target_lid) => {
+            let switched = routes
+                .iter()
+                .find(|r| r.lid_code.eq_ignore_ascii_case(&target_lid))
+                .cloned();
+            let Some(next_route) = switched else {
+                return SessionLoopExit::Idle;
+            };
+            let Some(next_models) = store.packs.get(next_route.pack_id) else {
+                return SessionLoopExit::Idle;
+            };
+            match run_single_model_session_with_routes(
+                store,
+                next_models,
+                None,
+                &candidate_lid_codes,
+                &next_route.asr_code,
+                req,
+                Some(&routes),
+                &mut audio_buf,
+                started_at,
+                cmd_rx,
+                emit,
+            ) {
+                SingleSessionOutcome::Exit(exit) => exit,
+                SingleSessionOutcome::SwitchLiveTo(_) => SessionLoopExit::Idle,
             }
         }
     }
@@ -449,7 +939,7 @@ fn run_session_orchestrated(
 
 enum SingleSessionOutcome {
     Exit(SessionLoopExit),
-    SwitchLiveToEnglish,
+    SwitchLiveTo(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,8 +947,38 @@ fn run_single_model_session(
     store: &LoadedModels,
     models: &Models,
     early_lid: Option<&lid::Model>,
+    lid_candidates: &[&str],
     lang_code: &str,
     req: &SessionRequest,
+    audio_buf: &mut Vec<f32>,
+    started_at: Instant,
+    cmd_rx: &Receiver<AsrCommand>,
+    emit: &(dyn Fn(AsrWorkerEvent) + Send),
+) -> SingleSessionOutcome {
+    run_single_model_session_with_routes(
+        store,
+        models,
+        early_lid,
+        lid_candidates,
+        lang_code,
+        req,
+        None,
+        audio_buf,
+        started_at,
+        cmd_rx,
+        emit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_model_session_with_routes(
+    store: &LoadedModels,
+    models: &Models,
+    early_lid: Option<&lid::Model>,
+    lid_candidates: &[&str],
+    lang_code: &str,
+    req: &SessionRequest,
+    multilang_routes: Option<&[ActiveRoute]>,
     audio_buf: &mut Vec<f32>,
     started_at: Instant,
     cmd_rx: &Receiver<AsrCommand>,
@@ -509,6 +1029,21 @@ fn run_single_model_session(
             AsrCommand::Shutdown => {
                 return SingleSessionOutcome::Exit(SessionLoopExit::Shutdown);
             }
+            AsrCommand::PrepareModels {
+                models_dir,
+                low_ram_mode,
+                idle_unload_secs,
+            } => {
+                return SingleSessionOutcome::Exit(SessionLoopExit::PrepareModels {
+                    models_dir,
+                    low_ram_mode,
+                    idle_unload_secs,
+                });
+            }
+            AsrCommand::UpdateConfig { .. } => {}
+            AsrCommand::UnloadModels => {
+                return SingleSessionOutcome::Exit(SessionLoopExit::UnloadModels);
+            }
             AsrCommand::EnsureModels {
                 models_dir,
                 low_ram_mode,
@@ -524,6 +1059,8 @@ fn run_single_model_session(
                 hinglish_script,
                 auto_lid,
                 context_phrases,
+                enabled_languages,
+                explicit_lang,
             } => {
                 return SingleSessionOutcome::Exit(SessionLoopExit::StartNext(SessionRequest {
                     session_id,
@@ -531,6 +1068,8 @@ fn run_single_model_session(
                     hinglish_script,
                     auto_lid,
                     context_phrases,
+                    enabled_languages,
+                    explicit_lang,
                 }));
             }
             AsrCommand::CancelSession { session_id } if session_id == req.session_id => {
@@ -552,16 +1091,22 @@ fn run_single_model_session(
                 if !lid_decided
                     && audio_buf.len() >= next_lid_probe_at
                     && let Some(lid_model) = early_lid
+                    && !lid_candidates.is_empty()
                 {
                     if let Some(speech) = lid_model.speech(audio_buf)
                         && speech.len() >= EARLY_LID_VOICED_SAMPLES
                     {
                         lid_decided = true;
-                        if let Some((detected, prob)) = lid_model.detect(&speech, &["en", "hi"])
-                            && detected == "en"
-                            && prob >= AUTO_SWITCH_EN_CONFIDENCE
-                        {
-                            return SingleSessionOutcome::SwitchLiveToEnglish;
+                        if let Some((detected, prob)) = lid_model.detect(&speech, lid_candidates) {
+                            if multilang_routes.is_some() {
+                                let base_active =
+                                    lang_code.split(['-', '_']).next().unwrap_or(lang_code);
+                                if !detected.eq_ignore_ascii_case(base_active) && prob >= 0.72 {
+                                    return SingleSessionOutcome::SwitchLiveTo(detected);
+                                }
+                            } else if detected == "en" && prob >= AUTO_SWITCH_EN_CONFIDENCE {
+                                return SingleSessionOutcome::SwitchLiveTo(detected);
+                            }
                         }
                     } else {
                         next_lid_probe_at = audio_buf
@@ -586,6 +1131,8 @@ fn run_single_model_session(
                     store,
                     session,
                     lang_code,
+                    multilang_routes,
+                    lid_candidates,
                     req,
                     audio_buf,
                     &mut committed,
@@ -608,6 +1155,8 @@ fn finalize_utterance(
     store: &LoadedModels,
     mut active_session: Session<'_>,
     active_lang_code: &str,
+    multilang_routes: Option<&[ActiveRoute]>,
+    lid_candidates: &[&str],
     req: &SessionRequest,
     audio_buf: &[f32],
     committed: &mut Vec<Word>,
@@ -626,9 +1175,28 @@ fn finalize_utterance(
     );
     let live_raw_text = join_words(committed);
 
+    if let Some(routes) = multilang_routes
+        && let Some(lid_model) = store.lid.as_ref()
+        && !audio_buf.is_empty()
+        && !routes.is_empty()
+    {
+        return finalize_multilang_auto_utterance(
+            store,
+            routes,
+            lid_candidates,
+            lid_model,
+            active_lang_code,
+            &live_raw_text,
+            req,
+            audio_buf,
+            started_at,
+        );
+    }
+
     if req.language == LanguageMode::Auto
+        && req.explicit_lang.is_none()
         && let (Some(en_models), Some(hi_models), Some(lid_model)) =
-            (store.en.as_ref(), store.hi.as_ref(), store.lid.as_ref())
+            (store.en(), store.hi(), store.lid.as_ref())
         && !audio_buf.is_empty()
     {
         return finalize_auto_utterance(
@@ -656,6 +1224,136 @@ fn finalize_utterance(
         raw_text: live_raw_text,
         formatted_text,
         detected_lang_code: active_lang_code.to_owned(),
+        resolved_language,
+        duration_ms: elapsed_duration(started_at),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_multilang_auto_utterance(
+    store: &LoadedModels,
+    routes: &[ActiveRoute],
+    lid_candidates: &[&str],
+    lid_model: &lid::Model,
+    active_lang_code: &str,
+    live_raw_text: &str,
+    req: &SessionRequest,
+    audio_buf: &[f32],
+    started_at: Instant,
+) -> AsrWorkerEvent {
+    let pick_route = |pcm: &[f32]| -> Option<&ActiveRoute> {
+        let voiced = lid_model.speech(pcm);
+        let slice = voiced.as_deref().unwrap_or(pcm);
+        if let Some((detected, _)) = lid_model.detect(slice, lid_candidates) {
+            if let Some(hit) = routes.iter().find(|r| {
+                r.lid_code.eq_ignore_ascii_case(&detected)
+                    && !(detected == "hi" && r.ui_code == "hi-Deva"
+                        && routes.iter().any(|x| x.ui_code == "hi"))
+            }) {
+                return Some(hit);
+            }
+            if let Some(hit) = routes.iter().find(|r| r.lid_code.eq_ignore_ascii_case(&detected)) {
+                return Some(hit);
+            }
+        }
+        routes
+            .iter()
+            .find(|r| r.asr_code == active_lang_code)
+            .or_else(|| routes.first())
+    };
+
+    let segments = collect_speech_segments(lid_model, audio_buf);
+    if segments.len() >= 2 {
+        let mut raw_parts = Vec::new();
+        let mut formatted_parts = Vec::new();
+        let mut last_ui_code = active_lang_code;
+        for (s, e) in segments {
+            let Some(seg_pcm) = audio_buf.get(s..e) else {
+                continue;
+            };
+            let Some(route) = pick_route(seg_pcm) else {
+                continue;
+            };
+            let Some(models) = store.packs.get(route.pack_id) else {
+                continue;
+            };
+            let raw = transcribe_segment(models, &route.asr_code, seg_pcm, &req.context_phrases);
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let fmt = if route.ui_code == "hi" {
+                let res = resolve_output_language(
+                    LanguageMode::Hinglish,
+                    "hi",
+                    &raw,
+                    req.hinglish_script,
+                );
+                format_transcript(&raw, res, req.hinglish_script)
+            } else {
+                format_transcript(&raw, LanguageMode::English, req.hinglish_script)
+            };
+            raw_parts.push(raw);
+            formatted_parts.push(fmt);
+            last_ui_code = route.ui_code;
+        }
+        return AsrWorkerEvent::Finished {
+            session_id: req.session_id,
+            raw_text: raw_parts.join(" "),
+            formatted_text: formatted_parts.join(" "),
+            detected_lang_code: last_ui_code.to_owned(),
+            resolved_language: LanguageMode::Auto,
+            duration_ms: elapsed_duration(started_at),
+        };
+    }
+
+    let seg_pcm = segments
+        .first()
+        .and_then(|&(s, e)| audio_buf.get(s..e))
+        .unwrap_or(audio_buf);
+    let Some(best_route) = pick_route(seg_pcm) else {
+        return AsrWorkerEvent::Finished {
+            session_id: req.session_id,
+            raw_text: live_raw_text.to_owned(),
+            formatted_text: live_raw_text.to_owned(),
+            detected_lang_code: active_lang_code.to_owned(),
+            resolved_language: LanguageMode::Auto,
+            duration_ms: elapsed_duration(started_at),
+        };
+    };
+
+    let raw_text = if best_route.asr_code == active_lang_code && !live_raw_text.trim().is_empty() {
+        live_raw_text.to_owned()
+    } else if let Some(models) = store.packs.get(best_route.pack_id) {
+        let decoded = transcribe_segment(models, &best_route.asr_code, seg_pcm, &req.context_phrases);
+        if decoded.trim().is_empty() && !live_raw_text.trim().is_empty() {
+            live_raw_text.to_owned()
+        } else {
+            decoded
+        }
+    } else {
+        live_raw_text.to_owned()
+    };
+
+    let resolved_language = if best_route.ui_code == "hi" {
+        resolve_output_language(LanguageMode::Auto, "hi", &raw_text, req.hinglish_script)
+    } else if best_route.ui_code == "en" {
+        LanguageMode::English
+    } else if best_route.ui_code == "hi-Deva" {
+        LanguageMode::Hindi
+    } else {
+        LanguageMode::Auto
+    };
+    let formatted_text = if best_route.ui_code == "hi" {
+        format_transcript(&raw_text, resolved_language, req.hinglish_script)
+    } else {
+        format_transcript(&raw_text, LanguageMode::English, req.hinglish_script)
+    };
+
+    AsrWorkerEvent::Finished {
+        session_id: req.session_id,
+        raw_text,
+        formatted_text,
+        detected_lang_code: best_route.ui_code.to_owned(),
         resolved_language,
         duration_ms: elapsed_duration(started_at),
     }
@@ -888,6 +1586,9 @@ pub fn resolve_output_language(
     if decoded_lang_code == "hi-Deva" || requested == LanguageMode::Hindi {
         return LanguageMode::Hindi;
     }
+    if decoded_lang_code != "hi" && !decoded_lang_code.is_empty() {
+        return LanguageMode::Auto;
+    }
 
     let mut has_devanagari = false;
     let mut has_latin = false;
@@ -1069,6 +1770,8 @@ mod tests {
                 hinglish_script: HinglishScript::RomanizedLatin,
                 auto_lid: true,
                 context_phrases: vec!["Win-Flow".to_owned()],
+                enabled_languages: Vec::new(),
+                explicit_lang: None,
             });
             engine.send(AsrCommand::PushAudio {
                 session_id: sid,
@@ -1091,6 +1794,165 @@ mod tests {
                 }
             };
             assert!(finished.is_empty(), "silence should produce empty text");
+        }
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn lazy_prepare_loads_on_session_and_evicts_after_idle_timeout() {
+        use crate::catalog::all_unpacked_present;
+        let models_dir = AppPaths::resolve_default().models_dir;
+        if !all_unpacked_present(&models_dir) {
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let engine = AsrEngine::spawn(move |ev| {
+            let _ = tx.send(ev);
+        })
+        .expect("spawn engine");
+
+        engine.send(AsrCommand::PrepareModels {
+            models_dir,
+            low_ram_mode: true,
+            idle_unload_secs: 1,
+        });
+
+        let ready = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected immediate Ready from PrepareModels");
+        assert!(matches!(
+            ready,
+            AsrWorkerEvent::ModelsState(ModelsLoadState::Ready { .. })
+        ));
+
+        let sid = SessionId::new(77);
+        engine.send(AsrCommand::StartSession {
+            session_id: sid,
+            language: LanguageMode::English,
+            hinglish_script: HinglishScript::RomanizedLatin,
+            auto_lid: false,
+            context_phrases: Vec::new(),
+            enabled_languages: Vec::new(),
+            explicit_lang: None,
+        });
+        engine.send(AsrCommand::PushAudio {
+            session_id: sid,
+            samples_16k: vec![0.0; 6_400],
+        });
+        engine.send(AsrCommand::FinishSession { session_id: sid });
+
+        let mut saw_finished = false;
+        let mut saw_evicted = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline && !(saw_finished && saw_evicted) {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(AsrWorkerEvent::Finished { session_id, .. }) if session_id == sid => {
+                    saw_finished = true;
+                }
+                Ok(AsrWorkerEvent::ModelsEvicted) => {
+                    saw_evicted = true;
+                }
+                Ok(AsrWorkerEvent::Failed { message, .. }) => {
+                    panic!("lazy session failed: {message}");
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_finished, "expected lazy StartSession to finish");
+        assert!(
+            saw_evicted,
+            "expected ModelsEvicted after 1 s idle timeout"
+        );
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn shared_pack_and_multilang_routing_work_without_corrupting_scripts() {
+        assert_eq!(
+            resolve_output_language(
+                LanguageMode::Auto,
+                "mr",
+                "मी आज मराठीत बोलत आहे.",
+                HinglishScript::RomanizedLatin
+            ),
+            LanguageMode::Auto
+        );
+        assert_eq!(
+            resolve_output_language(
+                LanguageMode::Auto,
+                "ta",
+                "வணக்கம்",
+                HinglishScript::RomanizedLatin
+            ),
+            LanguageMode::Auto
+        );
+
+        use crate::catalog::all_unpacked_present;
+        let models_dir = AppPaths::resolve_default().models_dir;
+        if !all_unpacked_present(&models_dir) {
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let engine = AsrEngine::spawn(move |ev| {
+            let _ = tx.send(ev);
+        })
+        .expect("spawn engine");
+
+        engine.send(AsrCommand::PrepareModels {
+            models_dir,
+            low_ram_mode: false,
+            idle_unload_secs: 30,
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+
+        // Shared Marathi ("mr" on hi-mr-ur.tzf) + Russian ("ru" on en-ru-uk.tzf) + Auto routing
+        for (raw_sid, extra) in [
+            (91, Some("mr".to_owned())),
+            (92, Some("ru".to_owned())),
+            (93, None),
+        ] {
+            let sid = SessionId::new(raw_sid);
+            engine.send(AsrCommand::StartSession {
+                session_id: sid,
+                language: LanguageMode::Auto,
+                hinglish_script: HinglishScript::RomanizedLatin,
+                auto_lid: true,
+                context_phrases: Vec::new(),
+                enabled_languages: vec![
+                    "en".to_owned(),
+                    "hi-Deva".to_owned(),
+                    "hi".to_owned(),
+                    "mr".to_owned(),
+                    "ru".to_owned(),
+                ],
+                explicit_lang: extra,
+            });
+            engine.send(AsrCommand::PushAudio {
+                session_id: sid,
+                samples_16k: vec![0.0; 6_400],
+            });
+            engine.send(AsrCommand::FinishSession { session_id: sid });
+
+            let finished = loop {
+                match rx.recv_timeout(Duration::from_secs(15)) {
+                    Ok(AsrWorkerEvent::Finished {
+                        session_id,
+                        formatted_text,
+                        ..
+                    }) if session_id == sid => break formatted_text,
+                    Ok(AsrWorkerEvent::Failed { message, .. }) => {
+                        panic!("multilang session {sid} failed: {message}");
+                    }
+                    Ok(_) => continue,
+                    Err(err) => panic!("multilang session {sid} timeout: {err}"),
+                }
+            };
+            assert!(finished.is_empty());
         }
 
         engine.shutdown();

@@ -127,6 +127,14 @@ fn default_max_history_entries() -> usize {
     500
 }
 
+fn default_idle_unload_secs() -> u64 {
+    45
+}
+
+pub fn default_enabled_languages() -> Vec<String> {
+    vec!["en".to_owned(), "hi-Deva".to_owned(), "hi".to_owned()]
+}
+
 /// Hardware GPU preference for Win-Flow's DX12 UI renderer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GpuPreference {
@@ -184,6 +192,12 @@ pub struct AppSettings {
     pub selected_mic_id: Option<String>,
     pub sound_effects: bool,
     pub low_ram_mode: bool,
+    #[serde(default = "default_idle_unload_secs")]
+    pub idle_unload_secs: u64,
+    #[serde(default = "default_enabled_languages")]
+    pub enabled_languages: Vec<String>,
+    #[serde(default)]
+    pub selected_extra_language: Option<String>,
     pub launch_at_login: bool,
     #[serde(default = "default_max_history_entries")]
     pub max_history_entries: usize,
@@ -213,6 +227,9 @@ impl Default for AppSettings {
             selected_mic_id: None,
             sound_effects: false,
             low_ram_mode: false,
+            idle_unload_secs: default_idle_unload_secs(),
+            enabled_languages: default_enabled_languages(),
+            selected_extra_language: None,
             launch_at_login: false,
             max_history_entries: default_max_history_entries(),
             auto_check_updates: true,
@@ -239,6 +256,28 @@ impl AppSettings {
         self.hold_threshold_ms = self.hold_threshold_ms.clamp(120, 1200);
         self.toast_duration_ms = self.toast_duration_ms.clamp(800, 6000);
         self.max_history_entries = self.max_history_entries.clamp(20, 5000);
+        if self.idle_unload_secs > 3600 {
+            self.idle_unload_secs = 3600;
+        }
+        let mut cleaned_langs: Vec<String> = Vec::new();
+        for code in self.enabled_languages.drain(..) {
+            let trimmed: String = code.chars().filter(|c| !c.is_control()).take(32).collect();
+            let trimmed = trimmed.trim().to_owned();
+            if !trimmed.is_empty() && !cleaned_langs.contains(&trimmed) {
+                cleaned_langs.push(trimmed);
+            }
+        }
+        if cleaned_langs.is_empty() {
+            cleaned_langs = default_enabled_languages();
+        }
+        self.enabled_languages = cleaned_langs;
+        if let Some(extra) = self.selected_extra_language.take() {
+            let trimmed: String = extra.chars().filter(|c| !c.is_control()).take(32).collect();
+            let trimmed = trimmed.trim().to_owned();
+            if !trimmed.is_empty() {
+                self.selected_extra_language = Some(trimmed);
+            }
+        }
         if let Some(id) = self.selected_mic_id.take() {
             let cleaned: String = id
                 .chars()

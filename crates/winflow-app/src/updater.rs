@@ -24,6 +24,7 @@ use rune_update::service::{MakePlatform, UpdaterService};
 use rune_update::store::FileUpdateStore;
 use rune_update::trust::{SignatureMode, TrustPolicy, WindowsPublisherPolicy};
 use rune_update::windows::WindowsOptions;
+use serde::{Deserialize, Serialize};
 
 pub(crate) const APP_DISPLAY_NAME: &str = "Win-Flow";
 pub(crate) const APP_SLUG: &str = "winflow";
@@ -43,7 +44,7 @@ const RELEASE_PUBLIC_KEY: [u8; 32] = [
 ];
 
 /// High-level update lifecycle rendered in Settings & Sidebar.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum UpdatePhase {
     Disabled { reason: String },
     Idle,
@@ -58,7 +59,7 @@ pub(crate) enum UpdatePhase {
 }
 
 /// UI-safe snapshot of Win-Flow's self-updater state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UpdateUiState {
     pub current_version: String,
     pub phase: UpdatePhase,

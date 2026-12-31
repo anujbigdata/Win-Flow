@@ -24,13 +24,26 @@ pub(crate) fn view(
 ) -> El {
     let cfg = &s.snapshot.settings;
 
-    let lang_summary = cfg.language.display_name();
+    let extra_cnt = cfg
+        .enabled_languages
+        .iter()
+        .filter(|c| !matches!(c.as_str(), "en" | "hi-Deva" | "hi"))
+        .count();
+    let lang_summary = if let Some(extra) = cfg.selected_extra_language.as_deref() {
+        winflow_asr::catalog_all::catalog_language_by_code(extra)
+            .map(|c| format!("{} only", c.title))
+            .unwrap_or_else(|| extra.to_owned())
+    } else if cfg.language == winflow_core::LanguageMode::Auto && extra_cnt > 0 {
+        format!("Auto (All 3 + {extra_cnt})")
+    } else {
+        cfg.language.display_name().to_owned()
+    };
     let languages_card = grouped_card(p, "settings-languages-card")
         .child(setting_row(
             p,
             "manage-languages-row",
             "Languages",
-            lang_summary,
+            &lang_summary,
             Button::new("Manage")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -375,6 +388,34 @@ pub(crate) fn view(
             |s| s.update_settings(|c| c.launch_at_login = !c.launch_at_login),
         ));
 
+    let idle_unload_idx = match cfg.idle_unload_secs {
+        30 => 0,
+        45 => 1,
+        120 => 2,
+        _ => 3,
+    };
+    let idle_unload_seg =
+        SegmentedControl::new(&["30 s", "45 s", "2 m", "Off"], Some(idle_unload_idx))
+            .fit()
+            .on_pick(|s: &mut DashboardState, idx, _| {
+                let secs = match idx {
+                    0 => 30,
+                    1 => 45,
+                    2 => 120,
+                    _ => 0,
+                };
+                s.update_settings(|c| c.idle_unload_secs = secs);
+            })
+            .build(kit);
+
+    let memory_card = grouped_card(p, "settings-memory-card").child(setting_row(
+        p,
+        "idle-unload-row",
+        "Unload idle models",
+        "Releases TinyASR weights from RAM between dictations",
+        idle_unload_seg,
+    ));
+
     let updates_card = build_updates_card(s, p, kit);
 
     col()
@@ -429,6 +470,12 @@ pub(crate) fn view(
                         .gap(space::S2)
                         .child(section_kicker(p, "Appearance"))
                         .child(system_card),
+                )
+                .child(
+                    col()
+                        .gap(space::S2)
+                        .child(section_kicker(p, "Memory"))
+                        .child(memory_card),
                 ),
         )
 }

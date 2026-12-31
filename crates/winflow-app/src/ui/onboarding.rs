@@ -5,15 +5,16 @@ use rune::tok::space;
 use rune::{
     Cursor, El, ScrollSpec, Spring, SystemMaterial, TextStyle, col, el, icon, row, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 use winflow_asr::catalog::artifacts_for_languages;
+use winflow_asr::catalog_all::{ALL_CATALOG_LANGUAGES, LanguageGroup, artifacts_for_language_codes};
 use winflow_core::LanguageMode;
 
 use crate::bridge::AppCommand;
 use crate::downloader::{ModelDownloadPhase, format_speed};
 use crate::theme::{
     ICON_ALERT, ICON_ARROW_RIGHT, ICON_CHECK, ICON_DOWNLOAD, ICON_GLOBE, ICON_KEYBOARD, ICON_MIC,
-    ICON_REFRESH, ICON_SHIELD, ICON_WAVE, WinFlowPalette, radii,
+    ICON_REFRESH, ICON_SEARCH, ICON_SHIELD, ICON_WAVE, WinFlowPalette, radii,
 };
 use crate::ui::dashboard::DashboardState;
 use crate::ui::widgets::{
@@ -263,9 +264,33 @@ fn welcome_row(
         )
 }
 
+fn selected_onboarding_codes(s: &DashboardState) -> Vec<String> {
+    let mut codes = Vec::new();
+    if s.onb_english {
+        codes.push("en".to_owned());
+    }
+    if s.onb_hindi {
+        codes.push("hi-Deva".to_owned());
+    }
+    if s.onb_hinglish {
+        codes.push("hi".to_owned());
+    }
+    for code in &s.onb_extra_codes {
+        if !codes.iter().any(|c| c.eq_ignore_ascii_case(code)) {
+            codes.push(code.clone());
+        }
+    }
+    codes
+}
+
 fn step_select_languages(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
-    let any_selected = s.onb_english || s.onb_hindi || s.onb_hinglish;
-    let artifacts = artifacts_for_languages(s.onb_english, s.onb_hindi, s.onb_hinglish);
+    let any_selected =
+        s.onb_english || s.onb_hindi || s.onb_hinglish || !s.onb_extra_codes.is_empty();
+    let artifacts = if s.onb_extra_codes.is_empty() {
+        artifacts_for_languages(s.onb_english, s.onb_hindi, s.onb_hinglish)
+    } else {
+        artifacts_for_language_codes(&selected_onboarding_codes(s))
+    };
     let total_dl_bytes: u64 = artifacts
         .iter()
         .filter(|art| {
@@ -376,16 +401,30 @@ fn step_select_languages(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> E
     };
 
     let next_btn = if any_selected {
+        let codes_for_next = selected_onboarding_codes(s);
+        let has_extra = !s.onb_extra_codes.is_empty();
         primary_pill_cta(p, "onb-lang-next", &next_label, move |s| {
             let lang = preferred_language_mode(s.onb_english, s.onb_hindi, s.onb_hinglish);
-            s.update_settings(|c| c.language = lang);
+            let codes = codes_for_next.clone();
+            s.update_settings(move |c| {
+                c.language = lang;
+                if !codes.is_empty() {
+                    c.enabled_languages = codes;
+                }
+            });
             s.onb_step = OnboardingStep::DownloadModels;
             if total_dl_bytes > 0 {
-                s.send(AppCommand::DownloadSelectedModels {
-                    english: s.onb_english,
-                    hindi: s.onb_hindi,
-                    hinglish: s.onb_hinglish,
-                });
+                if has_extra {
+                    s.send(AppCommand::DownloadLanguageCodes {
+                        codes: selected_onboarding_codes(s),
+                    });
+                } else {
+                    s.send(AppCommand::DownloadSelectedModels {
+                        english: s.onb_english,
+                        hindi: s.onb_hindi,
+                        hinglish: s.onb_hinglish,
+                    });
+                }
             }
         })
     } else {
@@ -396,10 +435,33 @@ fn step_select_languages(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> E
             .build(kit)
     };
 
-    col()
+    let extra_toggle = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(
+            text("Need Tamil, Marathi, Russian, French, or other languages?")
+                .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                .color(p.theme.text_secondary),
+        )
+        .child(
+            Button::new(if s.onb_show_extra_picker {
+                "Hide extra"
+            } else {
+                "Add more"
+            })
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut DashboardState| {
+                s.onb_show_extra_picker = !s.onb_show_extra_picker;
+            })
+            .build(kit),
+        );
+
+    let mut content = col()
         .key("onb-select-languages")
         .w_full()
-        .gap(16.0)
+        .gap(14.0)
         .child(
             col()
                 .gap(4.0)
@@ -411,20 +473,104 @@ fn step_select_languages(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> E
         )
         .child(cards)
         .child(shared_summary)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(
-                    Button::new("Back")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut DashboardState| s.onb_step = OnboardingStep::Welcome)
-                        .build(kit),
-                )
-                .child(next_btn),
-        )
+        .child(extra_toggle);
+
+    if s.onb_show_extra_picker {
+        let q = s.language_search.text.trim().to_lowercase();
+        let search_box = TextInput::new(&s.language_search)
+            .leading_icon(&ICON_SEARCH)
+            .placeholder("Search 70+ TinyASR languages...")
+            .clear_button()
+            .width(None)
+            .on_edit(|s: &mut DashboardState| &mut s.language_search)
+            .build(kit);
+
+        let mut list = col()
+            .key("onb-extra-scroll")
+            .w_full()
+            .max_h(160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .gap(6.0);
+        let filtered: Vec<_> = ALL_CATALOG_LANGUAGES
+            .iter()
+            .filter(|c| c.group != LanguageGroup::DefaultThree)
+            .filter(|c| {
+                q.is_empty()
+                    || c.title.to_lowercase().contains(&q)
+                    || c.native.to_lowercase().contains(&q)
+            })
+            .collect();
+
+        for chunk in filtered.chunks(3) {
+            let mut r = row().w_full().gap(6.0);
+            for cat in chunk {
+                let checked = s
+                    .onb_extra_codes
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(cat.code));
+                let code = cat.code.to_owned();
+                r = r.child(
+                    row()
+                        .key(format!("onb-x-{}", cat.code))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(radii::PANEL)
+                        .continuous_corners()
+                        .fill(if checked { p.accent_soft } else { p.surface_subtle })
+                        .border(1.0, if checked { p.accent } else { p.hairline })
+                        .cursor(Cursor::Pointer)
+                        .center_y()
+                        .justify_between()
+                        .on_press(move |s: &mut DashboardState| {
+                            if let Some(pos) = s
+                                .onb_extra_codes
+                                .iter()
+                                .position(|x| x.eq_ignore_ascii_case(&code))
+                            {
+                                s.onb_extra_codes.remove(pos);
+                            } else {
+                                s.onb_extra_codes.push(code.clone());
+                            }
+                        })
+                        .child(
+                            text(format!("{} · {}", cat.title, cat.native))
+                                .font(TextStyle::new(11.5, 500.0).lh(15.0))
+                                .color(p.theme.text)
+                                .truncate(),
+                        ),
+                );
+            }
+            for _ in chunk.len()..3 {
+                r = r.child(el().grow(1.0).min_w(0.0));
+            }
+            list = list.child(r);
+        }
+
+        content = content.child(
+            surface_card(p, "onb-extra-box")
+                .padding(12.0)
+                .gap(8.0)
+                .child(search_box)
+                .child(list),
+        );
+    }
+
+    content.child(
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .child(
+                Button::new("Back")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut DashboardState| s.onb_step = OnboardingStep::Welcome)
+                    .build(kit),
+            )
+            .child(next_btn),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,7 +644,11 @@ fn select_lang_card(
 }
 
 fn step_download_models(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
-    let selected = artifacts_for_languages(s.onb_english, s.onb_hindi, s.onb_hinglish);
+    let selected = if s.onb_extra_codes.is_empty() {
+        artifacts_for_languages(s.onb_english, s.onb_hindi, s.onb_hinglish)
+    } else {
+        artifacts_for_language_codes(&selected_onboarding_codes(s))
+    };
     let all_selected_ready = selected.iter().all(|art| {
         s.snapshot
             .model_statuses
@@ -747,11 +897,17 @@ fn step_download_models(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Regular)
                     .on_press(|s: &mut DashboardState| {
-                        s.send(AppCommand::DownloadSelectedModels {
-                            english: s.onb_english,
-                            hindi: s.onb_hindi,
-                            hinglish: s.onb_hinglish,
-                        });
+                        if s.onb_extra_codes.is_empty() {
+                            s.send(AppCommand::DownloadSelectedModels {
+                                english: s.onb_english,
+                                hindi: s.onb_hindi,
+                                hinglish: s.onb_hinglish,
+                            });
+                        } else {
+                            s.send(AppCommand::DownloadLanguageCodes {
+                                codes: selected_onboarding_codes(s),
+                            });
+                        }
                     })
                     .build(kit),
             )

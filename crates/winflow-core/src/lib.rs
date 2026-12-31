@@ -20,7 +20,7 @@ pub mod storage;
 
 pub use config::{
     AppSettings, CapsLockMode, GpuPreference, HinglishScript, HudPosition, InjectionMethod,
-    LanguageMode, ThemePreference,
+    LanguageMode, ThemePreference, default_enabled_languages,
 };
 pub use dictionary::{DictionaryEntry, DictionaryStore, SnippetEntry};
 pub use history::{

@@ -6,12 +6,13 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use rune::{AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder, AudioInputStream};
+use serde::{Deserialize, Serialize};
 
 use crate::meter::AudioMeter;
 use crate::resample::to_16k_mono;
 
 /// Snapshot of an available Windows audio input device.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioDeviceInfo {
     pub id: String,
     pub name: String,

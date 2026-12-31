@@ -228,9 +228,7 @@ pub fn core_and_any_pack_present(models_dir: &Path) -> bool {
     let paths = ModelPaths::from_dir(models_dir);
     let core_ok = paths.vad.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
         && paths.para.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
-    let lang_ok = paths.en_asr.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
-        || paths.hi_asr.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
-    core_ok && lang_ok
+    core_ok && crate::catalog_all::any_pack_installed(models_dir)
 }
 
 /// Returns which selective artifacts are required for the chosen offline language checkboxes.

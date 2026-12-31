@@ -12,6 +12,7 @@
 )]
 
 pub mod catalog;
+pub mod catalog_all;
 pub mod engine;
 pub mod hinglish;
 pub mod postprocess;

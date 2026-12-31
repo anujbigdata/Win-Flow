@@ -59,6 +59,10 @@ pub(crate) struct DashboardState {
     pub onb_english: bool,
     pub onb_hindi: bool,
     pub onb_hinglish: bool,
+    pub onb_show_extra_picker: bool,
+    pub onb_extra_codes: Vec<String>,
+    pub show_all_languages: bool,
+    pub language_region_filter: usize,
     pub snapshot: UiSnapshot,
     pub bridge: AppBridge,
     pub history_search: TextEdit,
@@ -82,6 +86,10 @@ impl DashboardState {
             onb_english: true,
             onb_hindi: true,
             onb_hinglish: true,
+            onb_show_extra_picker: false,
+            onb_extra_codes: Vec::new(),
+            show_all_languages: false,
+            language_region_filter: 0,
             snapshot,
             bridge,
             history_search: TextEdit::new(""),
@@ -119,6 +127,11 @@ pub(crate) const APP_SCENES: &[AppScene] = &[
     ("languages", |s| {
         scene_home(s);
         s.tab = NavTab::Languages;
+    }),
+    ("languages-expanded", |s| {
+        scene_home(s);
+        s.tab = NavTab::Languages;
+        s.show_all_languages = true;
     }),
     ("languages-modal", |s| {
         scene_home(s);
@@ -185,11 +198,11 @@ pub(crate) const APP_SCENES: &[AppScene] = &[
             }
         }
         s.snapshot.download_file_phases = vec![
-            ("asr-en", ModelDownloadPhase::Installed),
-            ("asr-hi", ModelDownloadPhase::Downloading { percent: 48 }),
-            ("vad", ModelDownloadPhase::Pending),
-            ("lid", ModelDownloadPhase::Pending),
-            ("para", ModelDownloadPhase::Pending),
+            ("asr-en".to_owned(), ModelDownloadPhase::Installed),
+            ("asr-hi".to_owned(), ModelDownloadPhase::Downloading { percent: 48 }),
+            ("vad".to_owned(), ModelDownloadPhase::Pending),
+            ("lid".to_owned(), ModelDownloadPhase::Pending),
+            ("para".to_owned(), ModelDownloadPhase::Pending),
         ];
     }),
     ("onboarding-offline-error", |s| {
@@ -207,11 +220,11 @@ pub(crate) const APP_SCENES: &[AppScene] = &[
             m.present = false;
         }
         s.snapshot.download_file_phases = vec![
-            ("asr-en", ModelDownloadPhase::Failed("Offline".to_owned())),
-            ("asr-hi", ModelDownloadPhase::Pending),
-            ("vad", ModelDownloadPhase::Pending),
-            ("lid", ModelDownloadPhase::Pending),
-            ("para", ModelDownloadPhase::Pending),
+            ("asr-en".to_owned(), ModelDownloadPhase::Failed("Offline".to_owned())),
+            ("asr-hi".to_owned(), ModelDownloadPhase::Pending),
+            ("vad".to_owned(), ModelDownloadPhase::Pending),
+            ("lid".to_owned(), ModelDownloadPhase::Pending),
+            ("para".to_owned(), ModelDownloadPhase::Pending),
         ];
     }),
     ("onboarding-test", |s| {

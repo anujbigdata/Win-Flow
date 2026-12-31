@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use rune::Live;
 use rune_update::transport::{HttpRequest, Transport, TransportError, UreqTransport};
+use serde::{Deserialize, Serialize};
 use winflow_asr::catalog::{
     ModelArtifact, StreamingSha256, constant_time_hex_eq, gunzip_file, missing_artifacts_for,
 };
@@ -23,7 +24,7 @@ const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const ALLOWED_MODEL_PREFIX: &str = "https://huggingface.co/TelegramMessenger/TinyASR/";
 
 /// Per-file lifecycle state rendered in the Onboarding download list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ModelDownloadPhase {
     Pending,
     Downloading { percent: u8 },
@@ -96,7 +97,7 @@ pub(crate) fn run_selective_download_worker(
     }
 
     let missing = missing_artifacts_for(models_dir, &selected);
-    let mut phases: Vec<(&'static str, ModelDownloadPhase)> = selected
+    let mut phases: Vec<(String, ModelDownloadPhase)> = selected
         .iter()
         .map(|a| {
             let st = if missing.iter().any(|m| m.id == a.id) {
@@ -104,7 +105,7 @@ pub(crate) fn run_selective_download_worker(
             } else {
                 ModelDownloadPhase::Installed
             };
-            (a.id, st)
+            (a.id.to_owned(), st)
         })
         .collect();
 
@@ -246,7 +247,7 @@ fn stream_verify_and_unpack(
     transport: &UreqTransport,
     cancel: &AtomicBool,
     live_progress: &Arc<Live<f32>>,
-    phases: &mut Vec<(&'static str, ModelDownloadPhase)>,
+    phases: &mut [(String, ModelDownloadPhase)],
     orch_tx: &Sender<OrchestratorEvent>,
 ) -> Result<(), DownloadOutcomeError> {
     validate_model_url(artifact.url).map_err(DownloadOutcomeError::Failed)?;
@@ -328,7 +329,7 @@ fn stream_verify_and_unpack(
                         total_bytes,
                         speed_bps,
                         collect_model_statuses(models_dir),
-                        phases.clone(),
+                        phases.to_owned(),
                     );
                     last_emit = Instant::now();
                 }
@@ -377,7 +378,7 @@ fn stream_verify_and_unpack(
         total_bytes,
         0,
         collect_model_statuses(models_dir),
-        phases.clone(),
+        phases.to_owned(),
     );
 
     let actual_sha = hasher.finalize_hex();
@@ -395,8 +396,8 @@ fn stream_verify_and_unpack(
     Ok(())
 }
 
-fn set_file_phase(phases: &mut Vec<(&'static str, ModelDownloadPhase)>, id: &'static str, st: ModelDownloadPhase) {
-    if let Some((_, slot)) = phases.iter_mut().find(|(pid, _)| *pid == id) {
+fn set_file_phase(phases: &mut [(String, ModelDownloadPhase)], id: &str, st: ModelDownloadPhase) {
+    if let Some((_, slot)) = phases.iter_mut().find(|(pid, _)| pid == id) {
         *slot = st;
     }
 }
@@ -418,7 +419,7 @@ fn emit_progress(
     total_bytes: u64,
     speed_bps: u64,
     model_statuses: Vec<ModelFileStatus>,
-    file_phases: Vec<(&'static str, ModelDownloadPhase)>,
+    file_phases: Vec<(String, ModelDownloadPhase)>,
 ) {
     let frac = if total_bytes == 0 {
         1.0

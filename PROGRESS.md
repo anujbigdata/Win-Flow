@@ -1,7 +1,7 @@
 # PROGRESS.md — Win-Flow Build Tracker
 
 **Last Updated:** 2026-12-31  
-**Current Phase:** Liquid Glass UI Overhaul, Floating Pill Redesign & Guided First-Run Onboarding Complete
+**Current Phase:** Architecture Optimization (Phases A–C, Option C2 Split Daemon -> ~16.5 MB Idle RAM) & Full 38-Pack / 75-Language TinyASR Catalog Complete
 
 ---
 
@@ -94,7 +94,15 @@
   - Bumped `CURRENT_CONFIG_VERSION` (`2 -> 3`) and added `onboarding_completed: bool` (auto-upgrading legacy `v<=2` installs to `true`, launching fresh `.exe` installs straight into Onboarding even with `--background`)
   - Implemented 4-step Onboarding (`Welcome` -> `Select English / Hindi / Hinglish` with selective size estimates -> `Streaming Download` -> `Mic & CapsLock Quick Test`) plus partial language pack inference support in `winflow-asr::engine`
   - Built `downloader.rs` over `rune_update::transport::UreqTransport` (`rune-http` + Windows Schannel TLS, HTTPS-only redirects, `20s` idle read timeout, mid-stream `AtomicBool` cancel cleanup, `MB/s` speed & `%` progress, constant-time SHA-256 verification, `128 MiB` gzip cap, and offline retry/skip recovery)
-- [ ] User interactive live-microphone QA across Desktop (clipboard fallback), Notepad, VS Code, Chrome, Terminal (Hindi, Hinglish, English, mixed multi-turn)
+- [x] **Architecture RAM Optimization (Phases A, B, C — Option C2 Split Daemon):**
+  - **Phase A (Telemetry & Benchmark):** Added Win32 memory telemetry (`crates/winflow-win32/src/memory.rs`) and release `--bench-ram` harness. Captured **BEFORE baseline (`v0.1.3`)**: live `--background` tray consumed **`254.21 MB` Working Set / `278.64 MB` Private** (~120 MB eager ASR weights + ~156 MB eager DX12/NVIDIA GTX 1650 UMD).
+  - **Phase B (`third_party/tinyasr`, `winflow-asr`):** Added `Models::load_file_shared`, `load_shared_vad`, `load_shared_para`, `Models::share_threads_from`, and `lid::Model::set_shared_vad`; switched daemon startup from eager `EnsureModels` to `0 MB` `PrepareModels` lazy load on `StartSession`; skipped `tinylid` unless `Auto` uses >= 2 packs; added `idle_unload_secs` (default `45 s`, configurable `"30 s" | "45 s" | "2 m" | "Off"` in Settings -> Memory) auto-eviction + `trim_working_set()`. Phase B cut `--background` tray RAM to `88.02 MB WS / 120.40 MB Private` (`--bench-ram` `2a_after_lazy_prepare` `9.35 MB WS / 2.18 MB Private`).
+  - **Phase C (Option C2 Split-Process Daemon + Pure-Win32 HUD):** Built zero-GPU `Win32Hud` layered ARGB capsule `[✕ | 12 bars | ■]` + ClearType toast via `UpdateLayeredWindow` (`crates/winflow-win32/src/hud_pill.rs`), owner-SID DACL + `BCryptGenRandom` 256-bit token Win32 Named Pipe IPC (`crates/winflow-win32/src/pipe.rs`, `crates/winflow-app/src/ipc.rs`), and ephemeral `--ui-child` Rune DX12 window (exits completely when closed, releasing 100% GPU memory). **Observed Final Daemon RAM:** **`16.52 MB` Working Set / `3.71 MB` Private** (`GpuDlls: none`), **`16.79 MB` Working Set / `3.78 MB` Private** immediately after closing `--ui-child`!
+- [x] **Full TinyASR Multi-Language Catalog & Dynamic Auto Routing (`winflow-core`, `winflow-asr`, `winflow-app`):**
+  - Pinned verified HuggingFace `TelegramMessenger/TinyASR/models` byte sizes and LFS SHA-256 checksums for all **38 `.tzf.gz` packs + 3 shared core artifacts** covering 70+ languages/variants (`crates/winflow-asr/src/catalog_all.rs`).
+  - Added `enabled_languages: Vec<String>` and `selected_extra_language: Option<String>` in `crates/winflow-core/src/config.rs`, dynamic `HashMap<String, Models>` shared-core pool + multi-pack TinyLID auto-routing & Marathi/shared-pack protection in `crates/winflow-asr/src/engine.rs`, plus `UninstallPack` in `crates/winflow-app/src/bridge.rs`.
+  - Upgraded `ui/languages.rs`, `ui/onboarding.rs`, and `ui/settings.rs` to show **strictly English, Hindi, and Hinglish by default**, with expandable search/region filter (`Browse 70+` / `Add more`), `0 MB · Shared` instant enablement for co-packaged languages (e.g. Marathi/Urdu on `hi-mr-ur.tzf`, Russian/Ukrainian on `en-ru-uk.tzf`), streaming pack downloads, and pack uninstall.
+- [ ] User interactive live-microphone QA across Desktop (clipboard fallback), Notepad, VS Code, Chrome, Terminal (Hindi, Hinglish, English, extra languages, mixed multi-turn)
 
 ---
 
@@ -125,10 +133,10 @@
 | 2026-12-31 | Pure `[✕ | waveform | ■]` HUD pill + Chromium/Antigravity UIA auto-paste fix (`cargo test --locked --workspace`, strict `clippy`, headless DX12 HUD snaps) | Exit 0 (0 clippy warnings; 84 unit + 2 doc tests passed; `glyphs 0`) | Removed top `AUTO` + live-text ribbon & pill text; upgraded `AudioMeter` + `MeterPump` breathing equalizer wave + `Spring::new(0.24, 0.14)` entrance; fixed `focus.rs` with `GetGUIThreadInfo(0)`, `UIA_TextEditPatternId`, `UIA_TextPattern2Id::GetCaretRange`, `CurrentAriaRole`, lazy Chromium AX wake, & `Antigravity.exe` + 400ms paste settle |
 | 2026-12-31 | Minimalist Hex/Wispr-style `#191919` / `#1F1F1F` UI overhaul (`cargo test --locked --workspace`, strict `clippy`, DX12 dark/light snaps across all screens) | Exit 0 (0 clippy warnings; 84 unit + 2 doc tests passed; `warnings: []`) | Calibrated dark palette (`#191919` canvas/sidebar, `#1F1F1F` matte cards, `#262626` subtle controls, restrained monochrome accent, `#3ECF8E` emerald semantic indicators/charts); stripped verbose AI sub-copy, home promo bento, and noisy footer metadata across `dashboard.rs`, `home.rs`, `insights.rs`, `dictionary.rs`, `languages.rs`, `settings.rs`, `onboarding.rs`, `theme.rs`, and `widgets.rs` |
 | 2026-12-31 | Warm low-glare Light Mode (`#E8E5DF` / `#F1EFEA`), Insights bar label fix, native Windows titlebar icon, & `v0.1.3` release build (`cargo test --workspace`, strict `clippy`, `winflow-pack --sequence 1003`) | Exit 0 (0 clippy warnings; 84 unit + 2 doc tests passed) | Replaced glaring `#FFFFFF` light theme with warm stone paper (`#E8E5DF` canvas, `#DFDCD5` sidebar, `#F1EFEA` surfaces, `#DCD9D1` controls); moved Insights `Desktop usage` percentage beside bar tracks; wired `rune::set_app_icon(notification-icon.png)` in `main.rs`; packaged `Win-Flow-v0.1.3-windows-x86_64-setup.exe` (`70,066,504` B) & `.zip` (`22,587,535` B) + `latest.json` (`seq 1003`) |
+| 2026-12-31 | Final post-edit verification (`clippy --locked --no-deps ... -D warnings`, `cargo test --locked --workspace`, DX12 UI snaps, `cargo build --release --locked -p winflow-app`, `--bench-ram`, 3-stage live daemon/`--ui-child` RAM test) | Exit 0 (0 clippy warnings; 95 unit + 2 doc tests passed) | `tinyasr` 32+2, `winflow-app` 14, `winflow-asr` 14, `winflow-audio` 4, `winflow-core` 18, `winflow-win32` 13; `--bench-ram` lazy prepare `9.30 MB WS / 2.07 MB Priv`; live `--background` daemon **`16.52 MB WS / 3.71 MB Priv`** (`0` GPU DLLs) -> **`16.79 MB WS / 3.78 MB Priv`** after `--ui-child` closes |
 
 ---
 
 ## Next Resume Step
 
-`v0.1.3` is built, packaged, and ready/published on GitHub Releases (`anujbigdata/Win-Flow`). Remaining interactive QA:
-- Live-microphone dictation QA on Windows across Desktop (clipboard fallback), Notepad, VS Code, Chrome, and Terminal in English, Hindi, Hinglish, and mixed Auto Mode, plus verifying interactive `[✕] / [■]` pill controls and first-run Onboarding.
+Option C2 (`~16.5 MB` idle daemon RAM) and the full 38-pack TinyASR multi-language catalog are implemented and verified. Ready to release/publish when requested, after optional live-microphone QA across extra downloaded languages and interactive Win32 layered HUD click tests.

@@ -7,6 +7,7 @@ description = "Selective TinyASR model catalog, streaming worker, and Hinglish p
 
 [dependencies]
 flate2 = { workspace = true }
+serde = { workspace = true }
 sha2 = { workspace = true }
 tinyasr = { workspace = true }
 winflow-core = { workspace = true }

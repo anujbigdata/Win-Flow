@@ -24,6 +24,7 @@
 mod ffi;
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::f64::consts::PI;
@@ -81,8 +82,8 @@ pub struct Model {
     norm: (Vec<f32>, Vec<f32>),
     head: Linear,
     #[cfg(feature = "std")]
-    exec: Option<alloc::sync::Arc<par::Exec>>,
-    vad: Option<crate::Vad>, // for `speech` (`set_vad`)
+    exec: Option<Arc<par::Exec>>,
+    vad: Option<Arc<crate::Vad>>, // for `speech` (`set_vad` / `set_shared_vad`)
 }
 
 // `speech`: Silero VAD's speech probability per 512 samples (32 ms) → stretches of speech, as Silero's own
@@ -395,8 +396,13 @@ impl Model {
     /// Silero VAD (silero_vad.onnx, v5 or v6: the file tinyasr's recognizer takes) for `speech`. Call it before the
     /// model is shared.
     pub fn set_vad(&mut self, silero_onnx: &[u8]) -> Result<(), &'static str> {
-        self.vad = Some(crate::Vad::from_onnx(silero_onnx)?);
+        self.vad = Some(Arc::new(crate::Vad::from_onnx(silero_onnx)?));
         Ok(())
+    }
+
+    /// Binds an already-loaded shared Silero [`Vad`] without parsing `silero_vad.onnx` again.
+    pub fn set_shared_vad(&mut self, vad: Arc<crate::Vad>) {
+        self.vad = Some(vad);
     }
 
     /// Whether `set_vad` gave the model a VAD: `speech` works.

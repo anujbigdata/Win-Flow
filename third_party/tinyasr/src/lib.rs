@@ -65,11 +65,13 @@ mod zapformer;
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub use context::DEFAULT_CONTEXT_SCORE;
 pub use file::Transcription;
 pub use session::Session;
+pub use tinypar::TinyPar;
 pub use vad::{Vad, VadState};
 
 /// Sample rate of all audio in and out (mono f32 in [-1, 1]).
@@ -147,17 +149,37 @@ pub struct Files<'a> {
 /// The loaded models; read-only, so one instance can serve several sessions.
 pub struct Models {
     asr: model::Model,
-    vad: Vad,
-    pub(crate) para: Option<tinypar::TinyPar>,
+    vad: Arc<Vad>,
+    pub(crate) para: Option<Arc<TinyPar>>,
     #[cfg(feature = "std")]
-    exec: Option<alloc::sync::Arc<par::Exec>>,
+    exec: Option<Arc<par::Exec>>,
+}
+
+/// Loads `silero_vad.onnx` once into an immutable `Arc<Vad>` suitable for sharing across
+/// multiple [`Models`] packs and [`lid::Model`] without duplicating ONNX buffers.
+#[cfg(feature = "std")]
+pub fn load_shared_vad(vad: impl AsRef<std::path::Path>) -> Result<Arc<Vad>, &'static str> {
+    let vad_bytes = std::fs::read(vad).map_err(|_| "vad file: cannot read")?;
+    Ok(Arc::new(Vad::from_onnx(&vad_bytes)?))
+}
+
+/// Loads `tinypar.tpar` once into an immutable `Arc<TinyPar>` suitable for sharing across
+/// multiple [`Models`] packs.
+#[cfg(feature = "std")]
+pub fn load_shared_para(para: impl AsRef<std::path::Path>) -> Result<Option<Arc<TinyPar>>, &'static str> {
+    let bytes = std::fs::read(para).map_err(|_| "para file: cannot read")?;
+    if bytes.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Arc::new(TinyPar::from_bytes(&bytes)?)))
+    }
 }
 
 impl Models {
     pub fn load(f: Files) -> Result<Models, &'static str> {
         Ok(Models {
             asr: crate::model::Model::from_bytes(f.asr)?,
-            vad: Vad::from_onnx(f.vad)?,
+            vad: Arc::new(Vad::from_onnx(f.vad)?),
             para: None,
             #[cfg(feature = "std")]
             exec: None,
@@ -168,11 +190,21 @@ impl Models {
     /// file is never held in RAM alongside the packed model.
     #[cfg(feature = "std")]
     pub fn load_file(asr: impl AsRef<std::path::Path>, vad: impl AsRef<std::path::Path>) -> Result<Models, &'static str> {
-        let vad_bytes = std::fs::read(vad).map_err(|_| "vad file: cannot read")?;
+        let vad = load_shared_vad(vad)?;
+        Self::load_file_shared(asr, vad, None)
+    }
+
+    /// Load a `.tzf` recognizer from disk while reusing pre-loaded shared [`Vad`] and [`TinyPar`] instances.
+    #[cfg(feature = "std")]
+    pub fn load_file_shared(
+        asr: impl AsRef<std::path::Path>,
+        vad: Arc<Vad>,
+        para: Option<Arc<TinyPar>>,
+    ) -> Result<Models, &'static str> {
         Ok(Models {
             asr: crate::model::Model::from_file(asr.as_ref())?,
-            vad: Vad::from_onnx(&vad_bytes)?,
-            para: None,
+            vad,
+            para,
             exec: None,
         })
     }
@@ -180,7 +212,7 @@ impl Models {
     /// Bind an optional `tinypar` paragraph / line-break model (`.tpar`, uncompressed). `None` disables paragraphing.
     pub fn set_para(&mut self, para: Option<&[u8]>) -> Result<(), &'static str> {
         self.para = match para {
-            Some(bytes) if !bytes.is_empty() => Some(tinypar::TinyPar::from_bytes(bytes)?),
+            Some(bytes) if !bytes.is_empty() => Some(Arc::new(tinypar::TinyPar::from_bytes(bytes)?)),
             _ => None,
         };
         Ok(())
@@ -190,10 +222,7 @@ impl Models {
     #[cfg(feature = "std")]
     pub fn set_para_file(&mut self, para: Option<&std::path::Path>) -> Result<(), &'static str> {
         self.para = match para {
-            Some(p) => {
-                let bytes = std::fs::read(p).map_err(|_| "para file: cannot read")?;
-                if bytes.is_empty() { None } else { Some(tinypar::TinyPar::from_bytes(&bytes)?) }
-            }
+            Some(p) => load_shared_para(p)?,
             None => None,
         };
         Ok(())
@@ -205,6 +234,15 @@ impl Models {
     #[cfg(feature = "std")]
     pub fn set_threads(&mut self, threads: usize) {
         self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Pool(par::Pool::new(threads))));
+    }
+
+    /// Reuses an existing [`Models`] thread pool when already configured so multi-pack workspaces
+    /// do not spawn duplicate worker pools.
+    #[cfg(feature = "std")]
+    pub fn share_threads_from(&mut self, other: &Models) {
+        if other.exec.is_some() {
+            self.exec = other.exec.clone();
+        }
     }
 
     /// Run the bigger steps through the host's parallel-for instead: `f(n, task)` must call `task(i)` for every i in
