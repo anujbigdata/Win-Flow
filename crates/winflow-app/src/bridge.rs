@@ -439,6 +439,7 @@ impl MeterPump {
             .name("winflow-meter-pump".to_owned())
             .spawn(move || {
                 let (lock, cv) = &*state;
+                let mut wave_phase = 0.0_f32;
                 let mut guard = lock_unpoisoned(lock);
                 while !guard.shutdown {
                     if !guard.active_dictation && !guard.active_test {
@@ -452,10 +453,16 @@ impl MeterPump {
                     drop(guard);
 
                     if dict_on {
-                        for (live, &val) in bars.iter().zip(snap.iter()) {
-                            let height = (0.14 + val * 0.86).clamp(0.12, 1.0);
+                        for (i, (live, &val)) in bars.iter().zip(snap.iter()).enumerate() {
+                            // Blend a gentle harmonic wave breath when paused between words so
+                            // the 12-band equalizer feels alive rather than frozen as flat dots.
+                            let breath = 0.14
+                                + 0.08
+                                    * (0.5 + 0.5 * (wave_phase - (i as f32) * 0.55).sin());
+                            let height = (breath + val * 0.86).clamp(0.14, 1.0);
                             live.set(height);
                         }
+                        wave_phase = (wave_phase + 0.16) % std::f32::consts::TAU;
                     }
                     if test_on {
                         mic_test_level.set(rms);

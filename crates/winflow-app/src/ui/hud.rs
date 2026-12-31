@@ -4,7 +4,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rune::tok::motion;
 use rune::{
     Color, Cursor, Cx, El, Live, LiveText, Shadow, Spring, SystemMaterial, TextStyle, Transition,
     Tx, col, el, icon, row, text,
@@ -19,7 +18,7 @@ use crate::theme::{
 use crate::ui::widgets::{GlassTier, apply_window_glass_material};
 
 pub(crate) const HUD_OVERLAY_KEY: &str = "winflow-hud";
-pub(crate) const HUD_SIZE: (f32, f32) = (476.0, 126.0);
+pub(crate) const HUD_SIZE: (f32, f32) = (212.0, 62.0);
 
 /// State owned by the transparent floating HUD overlay window.
 pub(crate) struct HudState {
@@ -173,9 +172,10 @@ fn scene_error_toast(s: &mut HudState) {
 pub(crate) fn hud_poll(s: &mut HudState, t: f64, tx: &mut Tx) -> bool {
     if matches!(s.presentation, HudPresentation::Processing { .. }) {
         for (i, bar) in s.bars.iter().enumerate() {
-            let phase = t * 7.5 - (i as f64) * 0.42;
+            let phase = t * 9.0 - (i as f64) * 0.48;
+            let envelope = 0.72 + 0.28 * (1.0 - (((i as f64) - 5.5) / 5.5).powi(2));
             #[allow(clippy::cast_possible_truncation)]
-            let val = 0.22 + 0.62 * (0.5 + 0.5 * phase.sin()) as f32;
+            let val = (0.20 + 0.68 * (0.5 + 0.5 * phase.sin()) * envelope) as f32;
             bar.set(val);
         }
         tx.wake_after(Duration::from_millis(16));
@@ -189,12 +189,9 @@ pub(crate) fn hud_view(s: &HudState, cx: &mut Cx<HudState>) -> El {
     let inner = match &s.presentation {
         HudPresentation::Hidden => return el().key("hud-hidden").size(1.0, 1.0),
         HudPresentation::Listening {
-            language,
-            locked_hands_free,
-            partial_text,
-            ..
-        } => build_listening_pill(s, &p, *language, *locked_hands_free, partial_text),
-        HudPresentation::Processing { language, .. } => build_processing_pill(s, &p, *language),
+            locked_hands_free, ..
+        } => build_listening_pill(s, &p, *locked_hands_free),
+        HudPresentation::Processing { .. } => build_processing_pill(s, &p),
         HudPresentation::Toast {
             kind,
             title,
@@ -216,9 +213,9 @@ fn glass_pill_shell(key: &'static str, p: &WinFlowPalette) -> El {
     let spec = p.hud_pill_glass;
     let base = row()
         .key(key)
-        .h(44.0)
-        .px(7.0)
-        .gap(10.0)
+        .h(46.0)
+        .px(8.0)
+        .gap(12.0)
         .center_y()
         .radius(radii::PILL)
         .continuous_corners();
@@ -244,64 +241,12 @@ fn glass_pill_shell(key: &'static str, p: &WinFlowPalette) -> El {
     if p.a11y.reduced_motion {
         styled
     } else {
-        styled.motion(motion::SNAPPY).transition(
-            Transition::scale(0.92)
-                .combined(Transition::offset(0.0, 8.0))
+        styled.motion(Spring::new(0.24, 0.14)).transition(
+            Transition::scale(0.88)
+                .combined(Transition::offset(0.0, 10.0))
                 .combined(Transition::opacity()),
         )
     }
-}
-
-fn preview_ribbon(s: &HudState, p: &WinFlowPalette, language: LanguageMode, locked: bool) -> El {
-    let spec = p.hud_pill_glass;
-    let base = row()
-        .key("hud-preview-ribbon")
-        .max_w(380.0)
-        .h(28.0)
-        .px(11.0)
-        .gap(8.0)
-        .center_y()
-        .radius(radii::PILL)
-        .continuous_corners();
-
-    let dot_color = if locked { p.recording_dot } else { p.accent };
-
-    let styled = if p.glass_enabled() {
-        apply_window_glass_material(base, p, SystemMaterial::Popover, GlassTier::HudPill)
-            .border_gradient(1.0, spec.rim_top, spec.rim_bottom)
-            .shadow(4.0, 12.0, Color::BLACK.alpha(0.28))
-    } else {
-        base.fill(spec.solid_fallback)
-            .border(1.2, Color::WHITE.alpha(0.25))
-    };
-
-    styled
-        .child(
-            row()
-                .key("preview-lang")
-                .gap(5.0)
-                .center_y()
-                .child(el().size(5.5, 5.5).radius(2.75).fill(dot_color))
-                .child(
-                    text(language.short_badge())
-                        .font(TextStyle::new(10.5, 600.0).lh(13.0))
-                        .color(p.hud_muted),
-                ),
-        )
-        .child(el().w(1.0).h(12.0).fill(Color::WHITE.alpha(0.14)).a11y_hidden())
-        .child(
-            el().key("preview-caption-wrap")
-                .max_w(290.0)
-                .center_y()
-                .child(
-                    text("")
-                        .key("live-caption")
-                        .font(TextStyle::new(12.0, 500.0).lh(15.0))
-                        .color(p.hud_text)
-                        .truncate()
-                        .live_text_reflow(&s.live_caption),
-                ),
-        )
 }
 
 fn cancel_pill_button(p: &WinFlowPalette) -> El {
@@ -317,13 +262,13 @@ fn cancel_pill_button(p: &WinFlowPalette) -> El {
         .fill(p.hud_cancel_bg)
         .hover_fill(p.hud_cancel_hover)
         .press_fill(Color::WHITE.alpha(0.32))
-        .hover_scale(1.05)
-        .press_scale(0.92)
+        .hover_scale(1.06)
+        .press_scale(0.90)
         .on_press(|s: &mut HudState| s.bridge.send(AppCommand::CancelDictation))
         .child(icon(&ICON_CLOSE, 13.0).color(p.hud_text))
 }
 
-fn stop_pill_button(p: &WinFlowPalette) -> El {
+fn stop_pill_button(p: &WinFlowPalette, active: bool) -> El {
     el().key("hud-stop-btn")
         .hit()
         .hit_slop(4.0)
@@ -333,97 +278,47 @@ fn stop_pill_button(p: &WinFlowPalette) -> El {
         .size(30.0, 30.0)
         .radius(15.0)
         .center()
-        .fill(p.hud_stop_bg)
+        .fill(if active {
+            p.hud_stop_bg
+        } else {
+            p.hud_stop_bg.alpha(0.65)
+        })
         .hover_fill(p.hud_stop_hover)
         .press_fill(p.hud_stop_bg)
-        .hover_scale(1.05)
-        .press_scale(0.92)
+        .hover_scale(1.06)
+        .press_scale(0.90)
         .on_press(|s: &mut HudState| s.bridge.send(AppCommand::StopDictation))
-        .child(icon(&ICON_STOP, 13.0).color(Color::WHITE))
+        .child(icon(&ICON_STOP, 12.5).color(Color::WHITE))
 }
 
 fn waveform_strip(s: &HudState, p: &WinFlowPalette, locked: bool) -> El {
-    let mut strip = row().key("waveform").h(20.0).px(4.0).gap(3.5).center_y();
+    let mut strip = row().key("waveform").h(24.0).px(4.0).gap(4.0).center_y();
 
     for (i, bar) in s.bars.iter().enumerate() {
         let color = p.hud_bar_color(i, BAND_COUNT, locked);
         strip = strip.child(
             el().key(format!("bar-{i}"))
-                .size(3.0, 18.0)
-                .radius(1.5)
+                .size(3.2, 22.0)
+                .radius(1.6)
                 .fill(color)
-                .live_h_frac(bar.smooth(Spring::new(0.10, 0.0))),
+                .live_h_frac(bar.smooth(Spring::new(0.14, 0.14))),
         );
     }
     strip
 }
 
-fn language_tag_badge(p: &WinFlowPalette, language: LanguageMode, locked: bool) -> El {
-    let dot_color = if locked { p.recording_dot } else { p.accent };
-    row()
-        .key("hud-lang-tag")
-        .h(20.0)
-        .px(7.0)
-        .gap(4.0)
-        .center_y()
-        .radius(10.0)
-        .fill(Color::WHITE.alpha(0.08))
-        .child(el().size(5.0, 5.0).radius(2.5).fill(dot_color))
-        .child(
-            text(language.short_badge())
-                .font(TextStyle::new(10.0, 600.0).lh(12.0))
-                .color(p.hud_muted),
-        )
-}
-
-fn build_listening_pill(
-    s: &HudState,
-    p: &WinFlowPalette,
-    language: LanguageMode,
-    locked_hands_free: bool,
-    partial_text: &str,
-) -> El {
-    let show_caption = s.show_live_preview && !partial_text.trim().is_empty();
-
-    let mut capsule = glass_pill_shell("hud-listening", p).child(cancel_pill_button(p));
-
-    if !show_caption {
-        capsule = capsule.child(language_tag_badge(p, language, locked_hands_free));
-    }
-
-    capsule = capsule
+fn build_listening_pill(s: &HudState, p: &WinFlowPalette, locked_hands_free: bool) -> El {
+    glass_pill_shell("hud-listening", p)
+        .child(cancel_pill_button(p))
         .child(waveform_strip(s, p, locked_hands_free))
-        .child(stop_pill_button(p));
-
-    if show_caption {
-        col()
-            .key("hud-listening-stack")
-            .items_center()
-            .gap(6.0)
-            .child(preview_ribbon(s, p, language, locked_hands_free))
-            .child(capsule)
-    } else {
-        capsule
-    }
+        .child(stop_pill_button(p, true))
 }
 
-fn build_processing_pill(s: &HudState, p: &WinFlowPalette, language: LanguageMode) -> El {
+fn build_processing_pill(s: &HudState, p: &WinFlowPalette) -> El {
     glass_pill_shell("hud-processing", p)
         .child(cancel_pill_button(p))
-        .child(language_tag_badge(p, language, false))
         .child(waveform_strip(s, p, false))
-        .child(
-            row()
-                .key("processing-chip")
-                .pr(6.0)
-                .center_y()
-                .child(
-                    text("Finishing...")
-                        .key("processing-label")
-                        .font(TextStyle::new(11.5, 500.0).lh(14.0))
-                        .color(p.hud_muted),
-                ),
-        )
+        .child(stop_pill_button(p, false))
 }
 
 fn build_toast_pill(p: &WinFlowPalette, kind: &ToastKind, title: &str, detail: &str) -> El {

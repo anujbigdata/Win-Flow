@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// Number of equalizer bars rendered in the Wispr Flow-style HUD pill.
 pub const BAND_COUNT: usize = 12;
 
-/// Bell-shaped gain weights so center bars peak naturally higher than outer bars.
+/// Bell-shaped gain weights with alternating micro-variance so neighboring bars ripple organically.
 const ENVELOPE_WEIGHTS: [f32; BAND_COUNT] = [
-    0.46, 0.58, 0.72, 0.86, 0.96, 1.00, 1.00, 0.96, 0.86, 0.72, 0.58, 0.46,
+    0.48, 0.66, 0.72, 0.90, 0.94, 1.00, 0.96, 0.98, 0.84, 0.76, 0.60, 0.48,
 ];
 
 /// Lock-free, zero-allocation meter updated on the audio callback thread and read at
@@ -71,15 +71,16 @@ impl AudioMeter {
                 _ => rms,
             };
 
-            // Logarithmic-feel boost tailored for typical speech amplitudes (0.01..0.25).
-            let blended = (slice_rms * 0.65 + rms * 0.35) * 6.5;
-            let shaped = (blended.sqrt() * weight).clamp(0.0, 1.0);
+            // Logarithmic-feel boost tailored for conversational laptop mic levels (0.005..0.22).
+            let harmonic = 0.88 + 0.12 * (((i as f32) * 1.45).sin().abs());
+            let blended = (slice_rms * 0.68 + rms * 0.32) * 8.5;
+            let shaped = (blended.sqrt() * weight * harmonic).clamp(0.0, 1.0);
 
             let prev = f32::from_bits(band_atom.load(Ordering::Acquire));
             let smoothed = if shaped >= prev {
-                prev + (shaped - prev) * 0.68
+                prev + (shaped - prev) * 0.74
             } else {
-                prev * 0.78 + shaped * 0.22
+                prev * 0.80 + shaped * 0.20
             };
             band_atom.store(smoothed.clamp(0.0, 1.0).to_bits(), Ordering::Release);
         }

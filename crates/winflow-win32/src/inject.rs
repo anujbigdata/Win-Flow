@@ -17,7 +17,7 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU,
-    VK_RETURN, VK_RWIN, VK_SHIFT, VK_V,
+    VK_RETURN, VK_RMENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::core::PCWSTR;
 use winflow_core::InjectionMethod;
@@ -289,8 +289,9 @@ fn paste_via_clipboard(text: &str, restore_clipboard: bool) -> Result<(), String
 
     if let Some(previous) = prior {
         thread::spawn(move || {
-            // Allow Chromium/Electron/Win32 apps time to read CF_UNICODETEXT on WM_PASTE.
-            thread::sleep(Duration::from_millis(200));
+            // Allow Chromium/Electron apps (including Antigravity/VS Code) ample time to read
+            // CF_UNICODETEXT after receiving Ctrl+V before restoring prior clipboard text.
+            thread::sleep(Duration::from_millis(400));
             // SAFETY: Only restore if the user has not copied something else in the meantime.
             if unsafe { GetClipboardSequenceNumber() } == seq_after_write {
                 let _ = write_clipboard_inner(&previous.0, true);
@@ -303,7 +304,7 @@ fn paste_via_clipboard(text: &str, restore_clipboard: bool) -> Result<(), String
 
 fn release_held_modifiers() -> Result<(), String> {
     let mut releases = Vec::new();
-    for vk in [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN] {
+    for vk in [VK_SHIFT, VK_CONTROL, VK_MENU, VK_RMENU, VK_LWIN, VK_RWIN] {
         // SAFETY: `GetAsyncKeyState` inspects current key state safely.
         if unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0 {
             releases.push(vk_input(vk, KEYEVENTF_KEYUP));
@@ -311,6 +312,7 @@ fn release_held_modifiers() -> Result<(), String> {
     }
     if !releases.is_empty() {
         send_input_batch(&releases)?;
+        thread::sleep(Duration::from_millis(10));
     }
     Ok(())
 }

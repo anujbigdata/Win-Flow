@@ -201,8 +201,8 @@ fn main() {
             .margin(20.0)
             .align(Align::Center)
             .sizing(ContentSizing::Fit)
-            .min_size((204.0, 68.0))
-            .max_size((480.0, 132.0))
+            .min_size((184.0, 58.0))
+            .max_size((460.0, 88.0))
             .release_gpu_after(Duration::from_secs(30))
             .poll(hud_poll)
             .scenes(HUD_SCENES),

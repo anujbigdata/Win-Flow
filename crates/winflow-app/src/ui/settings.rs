@@ -139,16 +139,6 @@ pub(crate) fn view(
             "Off: unrecognized surfaces safely fall back to clipboard copy instead of Ctrl+V.",
             cfg.paste_in_unrecognized_apps,
             |s| s.update_settings(|c| c.paste_in_unrecognized_apps = !c.paste_in_unrecognized_apps),
-        ))
-        .child(hairline(p, "out-sep-3"))
-        .child(setting_toggle_row(
-            p,
-            kit,
-            "hud-preview-row",
-            "Show live words in floating HUD",
-            "Streams partial words inside the floating pill while you speak.",
-            cfg.show_live_preview_in_hud,
-            |s| s.update_settings(|c| c.show_live_preview_in_hud = !c.show_live_preview_in_hud),
         ));
 
     // 3. Audio Input (WASAPI)

@@ -173,7 +173,7 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub restore_clipboard_after_paste: bool,
     pub paste_in_unrecognized_apps: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_live_preview_in_hud: bool,
     #[serde(default = "default_toast_duration_ms")]
     pub toast_duration_ms: u64,
@@ -205,7 +205,7 @@ impl Default for AppSettings {
             injection_method: InjectionMethod::AutoClipboardPaste,
             restore_clipboard_after_paste: true,
             paste_in_unrecognized_apps: false,
-            show_live_preview_in_hud: true,
+            show_live_preview_in_hud: false,
             toast_duration_ms: default_toast_duration_ms(),
             hud_position: HudPosition::BottomCenter,
             theme: ThemePreference::System,

@@ -412,6 +412,7 @@ impl DictationMachine {
             target_snapshot,
         };
         effects.push(MachineEffect::StopAudioCapture);
+        effects.push(MachineEffect::ProbeFocusTarget);
         effects.push(MachineEffect::FinishAsrSession);
         effects.push(MachineEffect::HudChanged(HudPresentation::Processing {
             language: self.settings.language,
