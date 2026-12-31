@@ -84,16 +84,15 @@ Win-Flow — Offline Windows Voice Dictation (English · Hindi · Hinglish)
 
 Quick Start (Portable Edition)
 ------------------------------
-1. Double-click `winflow-app.exe` to start Win-Flow in your system tray.
-2. On first run, open the Win-Flow dashboard -> Languages and click `Download`
-   once (~68.5 MiB) to fetch the 5 selective offline TinyASR model files into
-   `%LOCALAPPDATA%\\WinFlow\\models`.
-3. Hold `CapsLock` (>= 280 ms) to dictate push-to-talk, or quick-tap `CapsLock`
-   for hands-free dictation (`Shift + CapsLock` toggles regular Caps Lock;
-   `Esc` cancels).
+1. Double-click `winflow-app.exe` to launch the guided Setup Wizard (first run).
+2. Choose English, Hindi, Hinglish (or all 3 in Auto Mode) to stream the verified
+   selective TinyASR models (~34–68.5 MiB) into `%LOCALAPPDATA%\\WinFlow\\models`.
+3. Hold `CapsLock` (>= 280 ms) for push-to-talk, or quick-tap `CapsLock` for
+   hands-free dictation (`Shift + CapsLock` toggles regular Caps Lock; `Esc`
+   or the floating pill's `✕` / `■` buttons cancel or finish without stealing focus).
 4. Dictated text pastes automatically into any open editor, or copies to your
-   clipboard with a notification toast when no input field is focused.
-5. Future updates can be checked and applied automatically from Settings.
+   clipboard with a HUD toast when no input field is focused.
+5. Future updates can be downloaded silently and applied in one click from Settings.
 ";
 
     struct ZipEntry<'a> {

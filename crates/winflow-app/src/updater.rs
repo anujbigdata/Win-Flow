@@ -824,14 +824,14 @@ mod tests {
             app: APP_SLUG.to_owned(),
             artifact: APP_ARTIFACT.to_owned(),
             channel: FEED_CHANNEL.to_owned(),
-            sequence: 1001,
-            version: "0.1.1".to_owned(),
+            sequence: 99_000_000,
+            version: "99.0.0".to_owned(),
             rollout_percent: 100,
             required: false,
             notes: Some("Security & auto-update release".to_owned()),
             targets: vec![TargetArtifactInput {
                 target_key: "windows-x86_64".to_owned(),
-                url: "http://127.0.0.1:9/Win-Flow-v0.1.1-windows-x86_64.zip".to_owned(),
+                url: "http://127.0.0.1:9/Win-Flow-v99.0.0-windows-x86_64.zip".to_owned(),
                 size: 1234,
                 checksum: zip_sha,
                 patches: Vec::new(),
@@ -842,7 +842,7 @@ mod tests {
             build_and_sign_manifest(&signed_input, Some(kp.secret_key())).expect("signed manifest");
         let unsigned_json =
             build_and_sign_manifest(&signed_input, None).expect("unsigned manifest");
-        let tampered_json = valid_json.replacen("0.1.1", "0.1.9", 1);
+        let tampered_json = valid_json.replacen("99.0.0", "99.0.9", 1);
 
         let mut wrong_app_input = signed_input.clone();
         wrong_app_input.app = "impostor-app".to_owned();
@@ -896,7 +896,7 @@ mod tests {
             .expect("valid signed manifest accepted");
         assert!(matches!(outcome, FeedOutcome::Available(_)));
         let cap_meta = cap_ok.lock().expect("cap").clone().expect("captured");
-        assert_eq!(cap_meta.version, "0.1.1");
+        assert_eq!(cap_meta.version, "99.0.0");
         assert_eq!(
             cap_meta.notes.as_deref(),
             Some("Security & auto-update release")
