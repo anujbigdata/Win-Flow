@@ -11,6 +11,7 @@ use winflow_asr::catalog_all::{ALL_CATALOG_LANGUAGES, CatalogLanguage, LanguageG
 use winflow_core::{HinglishScript, LanguageMode};
 
 use crate::bridge::{AppCommand, ModelFileStatus};
+use crate::model_updater::ModelsUpdatePhase;
 use crate::theme::{
     ICON_CHECK, ICON_CLOSE, ICON_DOWNLOAD, ICON_MINUS, ICON_SEARCH, ICON_TRASH, WinFlowPalette,
     radii,
@@ -34,8 +35,8 @@ const THREE_LANGUAGES: [ThreeLangSpec; 3] = [
         mode: LanguageMode::English,
         title: "English",
         native_subtitle: "Global",
-        model_tag: "en-ru-uk · 33.4 MB",
-        summary: "Pure English + EOU",
+        model_tag: "en · 35.4 MB",
+        summary: "Pure English (v11)",
     },
     ThreeLangSpec {
         mode: LanguageMode::Hindi,
@@ -347,7 +348,7 @@ pub(crate) fn build_manage_languages_modal(
                 if s.snapshot.model_statuses.iter().all(|m| m.present) {
                     "All 5 selective model files ready".to_owned()
                 } else {
-                    "Download selective pack (~68.5 MiB)".to_owned()
+                    "Download selective pack (~70.3 MiB)".to_owned()
                 },
                 p.surface_subtle,
                 p.theme.text_secondary,
@@ -593,15 +594,20 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
                             .center_y()
                             .child(icon(&ICON_DOWNLOAD, 14.0).color(p.accent))
                             .child(
-                                text("Selective 3-language model pack (~68.5 MiB compressed)")
+                                text("Selective 3-language pack (~70.3 MiB)")
                                     .font(TextStyle::new(13.5, 500.0).lh(18.0))
-                                    .color(p.theme.text),
+                                    .color(p.theme.text)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(0.0),
                             ),
                     )
                     .child(
                         text(s.snapshot.models_dir.clone())
                             .font(TextStyle::new(11.5, 400.0).lh(15.0))
-                            .color(p.theme.text_secondary),
+                            .color(p.theme.text_secondary)
+                            .truncate()
+                            .w_full(),
                     ),
             )
             .child(
@@ -609,6 +615,26 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
                     .gap(space::S2)
                     .center_y()
                     .child(model_pill)
+                    .child(
+                        Button::new(if matches!(s.snapshot.models_update.phase, ModelsUpdatePhase::Checking) {
+                            "Checking..."
+                        } else {
+                            "Check"
+                        })
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .disabled(
+                            s.snapshot.downloading_models
+                                || matches!(
+                                    s.snapshot.models_update.phase,
+                                    ModelsUpdatePhase::Checking
+                                ),
+                        )
+                        .on_press(|s: &mut DashboardState| {
+                            s.send(AppCommand::CheckForModelUpdates);
+                        })
+                        .build(kit),
+                    )
                     .child(
                         Button::new(if s.snapshot.downloading_models {
                             "Downloading"
@@ -631,6 +657,12 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
                     ),
             ),
     );
+
+    if let Some(ota_banner) = build_models_ota_row(s, p, kit, "model-ota-card") {
+        models_card = models_card
+            .child(hairline(p, "model-ota-sep"))
+            .child(ota_banner);
+    }
 
     if s.snapshot.downloading_models || s.snapshot.download_status.is_some() {
         let mut dl_col = col().w_full().py(8.0).gap(6.0);
@@ -687,6 +719,25 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
             .child(model_file_row(item, p));
     }
 
+    let mut page = page_column("languages-col").child(page_header(p, "Languages", ""));
+
+    if matches!(
+        s.snapshot.models_update.phase,
+        ModelsUpdatePhase::Available { .. }
+            | ModelsUpdatePhase::AppUpgradeRequired { .. }
+            | ModelsUpdatePhase::Error { .. }
+    ) && let Some(top_ota) = build_models_ota_row(s, p, kit, "model-ota-top")
+    {
+        page = page.child(
+            surface_card(p, "languages-ota-banner")
+                .px(16.0)
+                .py(6.0)
+                .fill(p.accent_soft)
+                .border(1.0, p.accent)
+                .child(top_ota),
+        );
+    }
+
     col()
         .key("languages-scroll")
         .w_full()
@@ -696,8 +747,7 @@ pub(crate) fn view(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> El {
         .px(32.0)
         .py(28.0)
         .child(
-            page_column("languages-col")
-                .child(page_header(p, "Languages", ""))
+            page
                 .child(auto_card)
                 .child(
                     col()
@@ -852,9 +902,139 @@ fn language_card(p: &WinFlowPalette, spec: &ThreeLangSpec, selected: bool) -> El
     )
 }
 
+fn build_models_ota_row(
+    s: &DashboardState,
+    p: &WinFlowPalette,
+    kit: &Kit,
+    key_prefix: &'static str,
+) -> Option<El> {
+    if s.snapshot.downloading_models {
+        return None;
+    }
+
+    match &s.snapshot.models_update.phase {
+        ModelsUpdatePhase::Available {
+            count,
+            total_bytes,
+            notes,
+            ..
+        } => {
+            let headline = if s.snapshot.legacy_en_migration_available && *count == 1 {
+                format!("English v11 model available ({})", format_mib(*total_bytes))
+            } else {
+                format!(
+                    "{count} compatible model update(s) ready ({})",
+                    format_mib(*total_bytes)
+                )
+            };
+            let btn_label = if s.snapshot.legacy_en_migration_available && *count == 1 {
+                "Update English Model"
+            } else {
+                "Update Models"
+            };
+            let detail = if notes.trim().is_empty() {
+                "Signed TinyASR model update ready.".to_owned()
+            } else {
+                notes.clone()
+            };
+            Some(
+                row()
+                    .key(format!("{key_prefix}-available-row"))
+                    .w_full()
+                    .py(10.0)
+                    .center_y()
+                    .justify_between()
+                    .gap(space::S3)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(headline)
+                                    .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                                    .color(p.accent),
+                            )
+                            .child(
+                                text(detail)
+                                    .font(TextStyle::new(11.5, 400.0).lh(15.0))
+                                    .color(p.theme.text_secondary)
+                                    .wrap()
+                                    .w_full(),
+                            ),
+                    )
+                    .child(
+                        Button::new(btn_label)
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut DashboardState| {
+                                if s.snapshot.models_update.pending_entries.is_empty()
+                                    && s.snapshot.legacy_en_migration_available
+                                {
+                                    s.send(AppCommand::UpgradeEnglishModel);
+                                } else {
+                                    s.send(AppCommand::ApplyModelUpdates);
+                                }
+                            })
+                            .build(kit),
+                    ),
+            )
+        }
+        ModelsUpdatePhase::AppUpgradeRequired { incompatible_count } => Some(
+            row()
+                .key(format!("{key_prefix}-app-upgrade-row"))
+                .w_full()
+                .py(8.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text(format!(
+                        "{incompatible_count} newer model update(s) require updating Win-Flow first."
+                    ))
+                    .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                    .color(p.warning),
+                ),
+        ),
+        ModelsUpdatePhase::Error { message } => Some(
+            row()
+                .key(format!("{key_prefix}-err-row"))
+                .w_full()
+                .py(8.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text(message.clone())
+                        .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                        .color(p.danger)
+                        .wrap()
+                        .w_full(),
+                ),
+        ),
+        ModelsUpdatePhase::UpToDate => Some(
+            row()
+                .key(format!("{key_prefix}-uptodate-row"))
+                .w_full()
+                .py(6.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text(format!(
+                        "Model manifest verified · TinyASR engine v{}",
+                        s.snapshot.models_update.engine_version
+                    ))
+                    .font(TextStyle::new(11.5, 400.0).lh(15.0))
+                    .color(p.theme.text_secondary),
+                ),
+        ),
+        ModelsUpdatePhase::Idle | ModelsUpdatePhase::Checking | ModelsUpdatePhase::Applying => None,
+    }
+}
+
 fn model_file_row(item: &ModelFileStatus, p: &WinFlowPalette) -> El {
     let role_desc = match item.id.as_str() {
-        "asr-en" => "English encoder/decoder + EOU head",
+        "asr-en" => "English encoder/decoder (v11)",
+        "pack-en-ru-uk" => "Russian & Ukrainian acoustic pack (legacy EN fallback)",
         "asr-hi" => "Hindi & Hinglish ASR weights",
         "vad" => "Silero Voice Activity Detector",
         "lid" => "TinyLID language router (en / hi)",

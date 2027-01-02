@@ -18,6 +18,7 @@ mod downloader;
 mod gpu;
 #[cfg(target_os = "windows")]
 mod ipc;
+mod model_updater;
 mod portable_updater;
 mod theme;
 mod tray;
@@ -545,7 +546,9 @@ mod tests {
             match *name {
                 "home" | "home-update-ready" => assert_eq!(state.tab, NavTab::Home),
                 "insights" => assert_eq!(state.tab, NavTab::Insights),
-                "languages" | "languages-expanded" => assert_eq!(state.tab, NavTab::Languages),
+                "languages" | "languages-ota-ready" | "languages-expanded" => {
+                    assert_eq!(state.tab, NavTab::Languages)
+                }
                 "languages-modal" => {
                     assert_eq!(state.tab, NavTab::Settings);
                     assert!(state.languages_modal_open);

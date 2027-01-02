@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use tinyasr::{DEFAULT_BEAM, Event, Models, Options, Session, TinyPar, Transcription, Vad, Word, lid};
 use winflow_core::{DurationMs, HinglishScript, LanguageMode, SessionId, default_enabled_languages};
 
-use crate::catalog::{ModelPaths, core_and_any_pack_present, missing_artifacts};
+use crate::catalog::{
+    LEGACY_EN_RU_UK_UNPACKED, ModelPaths, core_and_any_pack_present, has_legacy_en_only,
+    missing_artifacts,
+};
 use crate::catalog_all::{CatalogLanguage, catalog_language_by_code, is_pack_installed, pack_by_id};
 use crate::postprocess::{format_transcript, join_words};
 
@@ -235,7 +238,13 @@ impl LoadedModels {
 
         let artifact = pack_by_id(pack_id)
             .ok_or_else(|| format!("Unknown speech model pack '{pack_id}'"))?;
-        let asr_path = self.models_dir.join(artifact.unpacked_filename);
+        let mut asr_path = self.models_dir.join(artifact.unpacked_filename);
+        if !asr_path.is_file() && pack_id == "asr-en" {
+            let legacy_en = self.models_dir.join(LEGACY_EN_RU_UK_UNPACKED);
+            if legacy_en.is_file() {
+                asr_path = legacy_en;
+            }
+        }
         if !asr_path.is_file() {
             return Err(format!(
                 "Language pack ({}) is missing — download it in Languages.",
@@ -635,6 +644,15 @@ fn resolve_model_lang_code(models: &Models, desired: &str) -> String {
     desired.to_owned()
 }
 
+fn is_en_lang_code(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    lower == "en" || lower.starts_with("en-") || lower.starts_with("en_")
+}
+
+fn resolve_en_code(models: &Models) -> String {
+    resolve_model_lang_code(models, "en")
+}
+
 fn collect_installed_auto_routes(
     models_dir: &Path,
     enabled: &[String],
@@ -644,10 +662,14 @@ fn collect_installed_auto_routes(
     } else {
         enabled.to_vec()
     };
+    let pack_ready = |pack_id: &str| {
+        is_pack_installed(models_dir, pack_id)
+            || (pack_id == "asr-en" && has_legacy_en_only(models_dir))
+    };
     let mut out: Vec<&'static CatalogLanguage> = Vec::new();
     for code in &source {
         if let Some(cat) = catalog_language_by_code(code)
-            && is_pack_installed(models_dir, cat.pack_id)
+            && pack_ready(cat.pack_id)
             && !out.iter().any(|existing| existing.code == cat.code)
         {
             out.push(cat);
@@ -656,7 +678,7 @@ fn collect_installed_auto_routes(
     // If none of `enabled` are downloaded yet, still use whatever pack is present on disk.
     if out.is_empty() {
         for cat in crate::catalog_all::ALL_CATALOG_LANGUAGES {
-            if is_pack_installed(models_dir, cat.pack_id) {
+            if pack_ready(cat.pack_id) {
                 out.push(cat);
                 break;
             }
@@ -757,13 +779,25 @@ fn run_session_orchestrated(
     }
 
     let (initial_lang_code, initial_models) = match req.language {
-        LanguageMode::English => ("en", store.en()),
-        LanguageMode::Hindi => ("hi-Deva", store.hi()),
-        LanguageMode::Hinglish => ("hi", store.hi()),
+        LanguageMode::English => (
+            store
+                .en()
+                .map(resolve_en_code)
+                .unwrap_or_else(|| "en-US".to_owned()),
+            store.en(),
+        ),
+        LanguageMode::Hindi => ("hi-Deva".to_owned(), store.hi()),
+        LanguageMode::Hinglish => ("hi".to_owned(), store.hi()),
         // Auto defaults live stream to `hi` when available, else falls back to English-only pack.
         LanguageMode::Auto => match store.hi() {
-            Some(hi) => ("hi", Some(hi)),
-            None => ("en", store.en()),
+            Some(hi) => ("hi".to_owned(), Some(hi)),
+            None => (
+                store
+                    .en()
+                    .map(resolve_en_code)
+                    .unwrap_or_else(|| "en-US".to_owned()),
+                store.en(),
+            ),
         },
     };
     let Some(initial_models) = initial_models else {
@@ -788,7 +822,7 @@ fn run_session_orchestrated(
         initial_models,
         store.lid.as_ref().filter(|_| allow_early_lid),
         &["en", "hi"],
-        initial_lang_code,
+        &initial_lang_code,
         req,
         &mut audio_buf,
         started_at,
@@ -802,12 +836,13 @@ fn run_session_orchestrated(
             let Some(en_models) = store.en() else {
                 return SessionLoopExit::Idle;
             };
+            let en_code = resolve_en_code(en_models);
             let second_outcome = run_single_model_session(
                 store,
                 en_models,
                 None,
                 &[],
-                "en",
+                &en_code,
                 req,
                 &mut audio_buf,
                 started_at,
@@ -1439,26 +1474,39 @@ fn finalize_auto_utterance(
     let voiced = lid_model.speech(seg_pcm);
     let voiced_slice = voiced.as_deref().unwrap_or(seg_pcm);
     let target_code = pick_auto_segment_lang(lid_model, voiced_slice);
+    let active_lid_code = if is_en_lang_code(active_lang_code) {
+        "en"
+    } else {
+        "hi"
+    };
 
-    let (raw_text, final_code) = if target_code == active_lang_code {
+    let (raw_text, final_code) = if target_code == active_lid_code {
         if live_raw_text.trim().is_empty() && voiced_slice.len() >= MIN_VOICED_FALLBACK_SAMPLES {
             // Alternate pass safety net if live model missed voiced audio.
-            let alt_code = if active_lang_code == "en" { "hi" } else { "en" };
-            let alt_models = if alt_code == "en" { en_models } else { hi_models };
-            let alt_raw = transcribe_segment(alt_models, alt_code, seg_pcm, &req.context_phrases);
-            if !alt_raw.trim().is_empty() {
-                (alt_raw, alt_code)
+            let alt_lid = if active_lid_code == "en" { "hi" } else { "en" };
+            let (alt_models, alt_asr_code) = if alt_lid == "en" {
+                (en_models, resolve_en_code(en_models))
             } else {
-                (live_raw_text.to_owned(), active_lang_code)
+                (hi_models, "hi".to_owned())
+            };
+            let alt_raw = transcribe_segment(alt_models, &alt_asr_code, seg_pcm, &req.context_phrases);
+            if !alt_raw.trim().is_empty() {
+                (alt_raw, alt_lid)
+            } else {
+                (live_raw_text.to_owned(), active_lid_code)
             }
         } else {
-            (live_raw_text.to_owned(), active_lang_code)
+            (live_raw_text.to_owned(), active_lid_code)
         }
     } else {
-        let target_models = if target_code == "en" { en_models } else { hi_models };
-        let decoded = transcribe_segment(target_models, target_code, seg_pcm, &req.context_phrases);
+        let (target_models, target_asr_code) = if target_code == "en" {
+            (en_models, resolve_en_code(en_models))
+        } else {
+            (hi_models, "hi".to_owned())
+        };
+        let decoded = transcribe_segment(target_models, &target_asr_code, seg_pcm, &req.context_phrases);
         if decoded.trim().is_empty() && !live_raw_text.trim().is_empty() {
-            (live_raw_text.to_owned(), active_lang_code)
+            (live_raw_text.to_owned(), active_lid_code)
         } else {
             (decoded, target_code)
         }
@@ -1492,15 +1540,23 @@ fn decode_auto_segment<'a>(
     let voiced = lid_model.speech(seg_pcm);
     let voiced_slice = voiced.as_deref().unwrap_or(seg_pcm);
     let primary_code = pick_auto_segment_lang(lid_model, voiced_slice);
-    let primary_models = if primary_code == "en" { en_models } else { hi_models };
+    let (primary_models, primary_asr_code) = if primary_code == "en" {
+        (en_models, resolve_en_code(en_models))
+    } else {
+        (hi_models, "hi".to_owned())
+    };
 
-    let mut raw = transcribe_segment(primary_models, primary_code, seg_pcm, &req.context_phrases);
+    let mut raw = transcribe_segment(primary_models, &primary_asr_code, seg_pcm, &req.context_phrases);
     let mut final_code = primary_code;
 
     if raw.trim().is_empty() && voiced_slice.len() >= MIN_VOICED_FALLBACK_SAMPLES {
         let alt_code = if primary_code == "en" { "hi" } else { "en" };
-        let alt_models = if alt_code == "en" { en_models } else { hi_models };
-        let alt_raw = transcribe_segment(alt_models, alt_code, seg_pcm, &req.context_phrases);
+        let (alt_models, alt_asr_code) = if alt_code == "en" {
+            (en_models, resolve_en_code(en_models))
+        } else {
+            (hi_models, "hi".to_owned())
+        };
+        let alt_raw = transcribe_segment(alt_models, &alt_asr_code, seg_pcm, &req.context_phrases);
         if !alt_raw.trim().is_empty() {
             raw = alt_raw;
             final_code = alt_code;
@@ -1580,7 +1636,7 @@ pub fn resolve_output_language(
     raw_text: &str,
     hinglish_script: HinglishScript,
 ) -> LanguageMode {
-    if decoded_lang_code == "en" {
+    if is_en_lang_code(decoded_lang_code) {
         return LanguageMode::English;
     }
     if decoded_lang_code == "hi-Deva" || requested == LanguageMode::Hindi {
@@ -1642,7 +1698,7 @@ fn apply_session_events(
         combined.extend(open_snapshot);
         combined.extend(tail_snapshot);
         let raw_partial = join_words(&combined);
-        let partial_mode = if active_lang_code == "en" {
+        let partial_mode = if is_en_lang_code(active_lang_code) {
             LanguageMode::English
         } else if req.language == LanguageMode::Auto {
             resolve_output_language(

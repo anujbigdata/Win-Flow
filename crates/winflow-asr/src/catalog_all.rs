@@ -43,6 +43,12 @@ pub const ALL_PACK_ARTIFACTS: &[ModelArtifact] = &[
     // Default English & Hindi/Hinglish packs match REQUIRED_ARTIFACTS[0..2].
     pack!(
         "asr-en",
+        "en",
+        35_370_459,
+        "90099a89382206519d84202a902d818cac6779187932e2b1f4571c48ba314574"
+    ),
+    pack!(
+        "pack-en-ru-uk",
         "en-ru-uk",
         33_400_935,
         "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53"
@@ -325,8 +331,8 @@ pub const ALL_CATALOG_LANGUAGES: &[CatalogLanguage] = &[
     lang!("as", "as", "as", "Assamese", "অসমীয়া", "pack-gu-bn-pa-si-or-as", LanguageGroup::IndianRegional),
     lang!("si", "si", "si", "Sinhala", "සිංහල", "pack-gu-bn-pa-si-or-as", LanguageGroup::IndianRegional),
     // --- Global (Europe, Americas, Asia, Middle East) ---
-    lang!("ru", "ru", "ru", "Russian", "Русский", "asr-en", LanguageGroup::Global),
-    lang!("uk", "uk", "uk", "Ukrainian", "Українська", "asr-en", LanguageGroup::Global),
+    lang!("ru", "ru", "ru", "Russian", "Русский", "pack-en-ru-uk", LanguageGroup::Global),
+    lang!("uk", "uk", "uk", "Ukrainian", "Українська", "pack-en-ru-uk", LanguageGroup::Global),
     lang!("es", "es", "es", "Spanish", "Español", "pack-en-es-it-pt", LanguageGroup::Global),
     lang!("it", "it", "it", "Italian", "Italiano", "pack-en-es-it-pt", LanguageGroup::Global),
     lang!("pt", "pt", "pt", "Portuguese", "Português", "pack-en-es-it-pt", LanguageGroup::Global),
@@ -483,8 +489,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_38_packs_have_valid_sha256_and_resolve_every_language() {
-        assert_eq!(ALL_PACK_ARTIFACTS.len(), 38);
+    fn all_39_packs_have_valid_sha256_and_resolve_every_language() {
+        assert_eq!(ALL_PACK_ARTIFACTS.len(), 39);
         for p in ALL_PACK_ARTIFACTS {
             assert_eq!(p.gz_sha256.len(), 64, "bad sha length for {}", p.id);
             assert!(

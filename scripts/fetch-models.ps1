@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
 Downloads and verifies ONLY the 5 offline TinyASR model files needed by Win-Flow
-(English, Hindi, Hinglish + Silero VAD + TinyLID + TinyPar; ~68.5 MiB compressed total).
+(English, Hindi, Hinglish + Silero VAD + TinyLID + TinyPar; ~70.3 MiB compressed total).
 
 .PARAMETER OutDir
 Target directory for decompressed models. Defaults to %LOCALAPPDATA%\WinFlow\models.
@@ -37,12 +37,12 @@ Write-Host "Win-Flow selective model directory: $OutDir" -ForegroundColor Cyan
 
 $artifacts = @(
     @{
-        Name     = "English ASR (en-ru-uk)"
-        Gz       = "en-ru-uk.tzf.gz"
-        Unpacked = "en-ru-uk.tzf"
-        Bytes    = 33400935
-        Sha256   = "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53"
-        Url      = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz"
+        Name     = "English ASR (en)"
+        Gz       = "en.tzf.gz"
+        Unpacked = "en.tzf"
+        Bytes    = 35370459
+        Sha256   = "90099a89382206519d84202a902d818cac6779187932e2b1f4571c48ba314574"
+        Url      = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en.tzf.gz"
     },
     @{
         Name     = "Hindi / Hinglish ASR (hi-mr-ur)"

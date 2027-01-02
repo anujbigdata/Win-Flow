@@ -2,6 +2,7 @@
 //!
 //! Usage:
 //!   winflow-pack [options]                 Pack setup.exe, portable .zip, SHA256SUMS.txt (+ optional signed latest.json)
+//!   winflow-pack models-manifest [options] Generate & Ed25519-sign models-manifest.json for OTA model updates
 //!   winflow-pack keygen --out <seed-file>  Generate an Ed25519 signing seed & print public key
 //!
 //! Options for pack:
@@ -53,6 +54,8 @@ mod windows_pack {
         ManifestBuildInput, TargetArtifactInput, build_and_sign_manifest, generate_keypair,
         sha256_reader,
     };
+    use rune_update::transport::{HttpRequest, Transport as _, UreqTransport};
+    use rune_update::trust::{public_key_from_secret, sign_message, verify_signature_strict};
     use rune_update::win_install::cli::WIN_INSTALL_MARKER;
     use rune_update::win_install::overlay::{
         SetupMeta, append_overlay, extract_zip_bytes, peek_overlay_from_path,
@@ -60,7 +63,13 @@ mod windows_pack {
     };
     use rune_update::win_install::product::ProductSpec;
     use rune_update::zeroize::Zeroizing;
-    use winflow_asr::catalog::sha256_hex;
+    use serde::Deserialize;
+    use winflow_asr::catalog::{REQUIRED_ARTIFACTS, sha256_hex};
+    use winflow_asr::catalog_all::ALL_PACK_ARTIFACTS;
+    use winflow_asr::manifest::{
+        MODELS_MANIFEST_SCHEMA, ManifestModelEntry, ModelsManifest, catalog_manifest_entries,
+        manifest_signing_message, validate_manifest_entry,
+    };
 
     const DEFAULT_GITHUB_RELEASES_DL_BASE: &str =
         "https://github.com/anujbigdata/Win-Flow/releases/download";
@@ -86,7 +95,7 @@ Quick Start (Portable Edition)
 ------------------------------
 1. Double-click `winflow-app.exe` to launch the guided Setup Wizard (first run).
 2. Choose English, Hindi, Hinglish (or all 3 in Auto Mode) to stream the verified
-   selective TinyASR models (~34–68.5 MiB) into `%LOCALAPPDATA%\\WinFlow\\models`.
+   selective TinyASR models (~34–70.3 MiB) into `%LOCALAPPDATA%\\WinFlow\\models`.
 3. Hold `CapsLock` (>= 280 ms) for push-to-talk, or quick-tap `CapsLock` for
    hands-free dictation (`Shift + CapsLock` toggles regular Caps Lock; `Esc`
    or the floating pill's `✕` / `■` buttons cancel or finish without stealing focus).
@@ -113,11 +122,343 @@ Quick Start (Portable Edition)
 
     pub(super) fn run() -> Result<(), String> {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if args.first().map(String::as_str) == Some("keygen") {
-            return run_keygen(args.get(1..).unwrap_or(&[]));
+        match args.first().map(String::as_str) {
+            Some("keygen") => return run_keygen(args.get(1..).unwrap_or(&[])),
+            Some("models-manifest") => return run_models_manifest(args.get(1..).unwrap_or(&[])),
+            _ => {}
         }
         let opts = parse_pack_args(&args)?;
         run_pack(opts)
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct UpstreamTinyAsrEntry {
+        languages: Vec<String>,
+        model: String,
+        version: u32,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct HfLfsMeta {
+        oid: String,
+        size: u64,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct HfTreeEntry {
+        path: String,
+        #[serde(default)]
+        size: u64,
+        #[serde(default)]
+        lfs: Option<HfLfsMeta>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct GitHubCommitSummary {
+        sha: String,
+    }
+
+    fn http_get_bytes(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
+        let transport = UreqTransport::new();
+        let mut headers = vec![("User-Agent".to_owned(), "Win-Flow-Pack/0.1".to_owned())];
+        if let Some(a) = accept {
+            headers.push(("Accept".to_owned(), a.to_owned()));
+        }
+        let req = HttpRequest {
+            url: url.to_owned(),
+            headers,
+            timeout: Some(std::time::Duration::from_secs(20)),
+        };
+        let mut resp = transport
+            .get_with_idle_timeout(&req, Some(std::time::Duration::from_secs(20)))
+            .map_err(|e| format!("HTTP GET `{url}`: {e}"))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("HTTP GET `{url}` returned status {}", resp.status));
+        }
+        let mut out = Vec::with_capacity(16 * 1024);
+        let mut buf = [0u8; 8192];
+        loop {
+            match std::io::Read::read(&mut resp.body, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len().saturating_add(n) > 8 * 1024 * 1024 {
+                        return Err(format!("HTTP response from `{url}` exceeded 8 MiB"));
+                    }
+                    if let Some(chunk) = buf.get(..n) {
+                        out.extend_from_slice(chunk);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("reading `{url}`: {e}")),
+            }
+        }
+        Ok(out)
+    }
+
+    fn format_utc_timestamp(unix_secs: u64) -> String {
+        let secs_of_day = unix_secs % 86_400;
+        let hour = secs_of_day / 3600;
+        let minute = (secs_of_day % 3600) / 60;
+        let second = secs_of_day % 60;
+        let days = (unix_secs / 86_400) as i64;
+        // Hinnant civil-from-days algorithm
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = y + if m <= 2 { 1 } else { 0 };
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+    }
+
+    fn resolve_pack_id_for_gz(gz_filename: &str, unpacked_filename: &str) -> String {
+        match gz_filename {
+            "en.tzf.gz" => return "asr-en".to_owned(),
+            "hi-mr-ur.tzf.gz" => return "asr-hi".to_owned(),
+            "silero_vad.onnx.gz" => return "vad".to_owned(),
+            "tinylid.bin.gz" => return "lid".to_owned(),
+            "tinypar.tpar.gz" => return "para".to_owned(),
+            _ => {}
+        }
+        if let Some(hit) = REQUIRED_ARTIFACTS
+            .iter()
+            .chain(ALL_PACK_ARTIFACTS.iter())
+            .find(|a| a.gz_filename == gz_filename)
+        {
+            return hit.id.to_owned();
+        }
+        let stem = unpacked_filename
+            .strip_suffix(".tzf")
+            .unwrap_or(unpacked_filename);
+        format!("pack-{stem}")
+    }
+
+    fn run_models_manifest(args: &[String]) -> Result<(), String> {
+        let mut fetch_upstream = false;
+        let mut models_json_path: Option<PathBuf> = None;
+        let mut upstream_commit: Option<String> = None;
+        let mut sequence: Option<u64> = None;
+        let mut out_path: Option<PathBuf> = None;
+        let mut key_env: Option<String> = None;
+        let mut key_file: Option<PathBuf> = None;
+        let mut allow_unsigned = false;
+
+        let mut i = 0;
+        while let Some(arg) = args.get(i) {
+            match arg.as_str() {
+                "--fetch-upstream" => fetch_upstream = true,
+                "--models-json" => {
+                    models_json_path =
+                        Some(PathBuf::from(next_arg(args, &mut i, "--models-json")?));
+                }
+                "--upstream-commit" => {
+                    upstream_commit = Some(next_arg(args, &mut i, "--upstream-commit")?.to_owned());
+                }
+                "--sequence" => {
+                    let raw = next_arg(args, &mut i, "--sequence")?;
+                    sequence = Some(
+                        raw.parse::<u64>()
+                            .map_err(|_| format!("invalid --sequence `{raw}`"))?,
+                    );
+                }
+                "--out" | "-o" => {
+                    out_path = Some(PathBuf::from(next_arg(args, &mut i, "--out")?));
+                }
+                "--key-env" => {
+                    key_env = Some(next_arg(args, &mut i, "--key-env")?.to_owned());
+                }
+                "--key-file" => {
+                    key_file = Some(PathBuf::from(next_arg(args, &mut i, "--key-file")?));
+                }
+                "--allow-unsigned" => allow_unsigned = true,
+                other => return Err(format!("unknown models-manifest flag `{other}`")),
+            }
+            i += 1;
+        }
+        if key_env.is_some() && key_file.is_some() {
+            return Err("pass either --key-env or --key-file, not both".to_owned());
+        }
+
+        let unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_798_900_000);
+        let seq = sequence.unwrap_or(unix_secs);
+        let generated_at = format_utc_timestamp(unix_secs);
+
+        let (commit_sha, entries) = if fetch_upstream || models_json_path.is_some() {
+            let resolved_commit = if let Some(c) = upstream_commit {
+                c
+            } else if fetch_upstream {
+                let commit_raw = http_get_bytes(
+                    "https://api.github.com/repos/dkaraush/tinyasr/commits/main",
+                    Some("application/vnd.github+json"),
+                )?;
+                let parsed: GitHubCommitSummary = serde_json::from_slice(&commit_raw)
+                    .map_err(|e| format!("parsing tinyasr commit JSON: {e}"))?;
+                parsed.sha
+            } else {
+                "1aeee83863b9fd795a8b994965d379735dfdab67".to_owned()
+            };
+
+            let models_json_bytes = if let Some(ref p) = models_json_path {
+                fs::read(p).map_err(|e| format!("reading `{}`: {e}", p.display()))?
+            } else {
+                http_get_bytes(
+                    "https://raw.githubusercontent.com/dkaraush/tinyasr/main/models.json",
+                    None,
+                )?
+            };
+            let upstream_list: Vec<UpstreamTinyAsrEntry> =
+                serde_json::from_slice(&models_json_bytes)
+                    .map_err(|e| format!("parsing upstream models.json: {e}"))?;
+
+            let hf_tree_bytes = http_get_bytes(
+                "https://huggingface.co/api/models/TelegramMessenger/TinyASR/tree/main/models",
+                None,
+            )?;
+            let hf_entries: Vec<HfTreeEntry> = serde_json::from_slice(&hf_tree_bytes)
+                .map_err(|e| format!("parsing HuggingFace tree API: {e}"))?;
+
+            let mut hf_map: std::collections::BTreeMap<String, (u64, String)> =
+                std::collections::BTreeMap::new();
+            for item in hf_entries {
+                let fname = item.path.strip_prefix("models/").unwrap_or(&item.path);
+                if let Some(lfs) = item.lfs {
+                    hf_map.insert(fname.to_owned(), (lfs.size, lfs.oid));
+                } else if item.size > 0 {
+                    // Skip un-hashed pointers without LFS oid
+                    let _ = item.size;
+                }
+            }
+
+            let mut built: Vec<ManifestModelEntry> = Vec::with_capacity(upstream_list.len());
+            for up in upstream_list {
+                let gz_filename = up
+                    .model
+                    .rsplit('/')
+                    .next()
+                    .ok_or_else(|| format!("invalid model URL `{}`", up.model))?
+                    .to_owned();
+                let unpacked_filename = gz_filename
+                    .strip_suffix(".gz")
+                    .ok_or_else(|| format!("expected .gz model filename, got `{gz_filename}`"))?
+                    .to_owned();
+                let id = resolve_pack_id_for_gz(&gz_filename, &unpacked_filename);
+
+                let (compressed_bytes, gz_sha256) = if let Some((sz, sha)) = hf_map.get(&gz_filename)
+                {
+                    (*sz, sha.clone())
+                } else if let Some(known) = REQUIRED_ARTIFACTS
+                    .iter()
+                    .chain(ALL_PACK_ARTIFACTS.iter())
+                    .find(|a| a.gz_filename == gz_filename)
+                {
+                    (known.compressed_bytes, known.gz_sha256.to_owned())
+                } else {
+                    return Err(format!(
+                        "HuggingFace metadata missing LFS SHA-256/size for `{gz_filename}`"
+                    ));
+                };
+
+                let entry = ManifestModelEntry {
+                    id,
+                    gz_filename,
+                    unpacked_filename,
+                    compressed_bytes,
+                    gz_sha256,
+                    url: up.model,
+                    min_tinyasr_version: up.version,
+                    langs: up.languages,
+                    notes: if up.version >= 11 {
+                        "TinyASR v11 English acoustic model (-26% fewer errors).".to_owned()
+                    } else {
+                        String::new()
+                    },
+                };
+                validate_manifest_entry(&entry)?;
+                built.push(entry);
+            }
+            (resolved_commit, built)
+        } else {
+            let commit = upstream_commit
+                .unwrap_or_else(|| "1aeee83863b9fd795a8b994965d379735dfdab67".to_owned());
+            (commit, catalog_manifest_entries())
+        };
+
+        let mut manifest = ModelsManifest {
+            schema: MODELS_MANIFEST_SCHEMA,
+            sequence: seq,
+            generated_at,
+            upstream_commit: commit_sha,
+            models: entries,
+            signature: None,
+        };
+
+        let seed_opts = PackOptions {
+            sequence: seq,
+            notes: None,
+            url_base: None,
+            key_env,
+            key_file,
+            out_dir: None,
+            write_manifest: true,
+        };
+        let signing_seed = load_signing_seed(&seed_opts)?;
+        if let Some(ref seed) = signing_seed {
+            let payload = manifest_signing_message(&manifest)?;
+            let sig = sign_message(seed, &payload);
+            let pub_key = public_key_from_secret(seed);
+            verify_signature_strict(&[pub_key], &payload, &sig)
+                .map_err(|e| format!("self-verifying models manifest signature: {e}"))?;
+            manifest.signature = Some(sig);
+        } else if !allow_unsigned {
+            return Err(
+                "missing signing key: pass --key-file <seed>, --key-env <VAR> (or set WINFLOW_UPDATE_SIGNING_KEY), or pass --allow-unsigned"
+                    .to_owned(),
+            );
+        }
+
+        let target_out = match out_path {
+            Some(p) => p,
+            None => find_workspace_root()?
+                .join("target")
+                .join("bundle")
+                .join("models-manifest.json"),
+        };
+        if let Some(parent) = target_out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("creating `{}`: {e}", parent.display()))?;
+        }
+
+        let json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("serializing models-manifest.json: {e}"))?;
+        let tmp = target_out.with_extension(format!("{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        fs::write(&tmp, json.as_bytes())
+            .map_err(|e| format!("writing `{}`: {e}", tmp.display()))?;
+        fs::rename(&tmp, &target_out)
+            .map_err(|e| format!("renaming `{}`: {e}", target_out.display()))?;
+
+        println!(
+            "[models-manifest] {} ({} models, {}signed, seq {}, upstream {})",
+            target_out.display(),
+            manifest.models.len(),
+            if signing_seed.is_some() {
+                "Ed25519-"
+            } else {
+                "un"
+            },
+            manifest.sequence,
+            manifest.upstream_commit
+        );
+        Ok(())
     }
 
     fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {

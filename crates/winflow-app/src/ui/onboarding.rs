@@ -206,7 +206,7 @@ fn step_welcome(_s: &DashboardState, p: &WinFlowPalette) -> El {
             p,
             "tile-langs",
             &ICON_GLOBE,
-            "English, Hindi & Hinglish (~68.5 MiB)",
+            "English, Hindi & Hinglish (~70.3 MiB)",
         ));
 
     col()
@@ -312,8 +312,8 @@ fn step_select_languages(s: &DashboardState, p: &WinFlowPalette, kit: &Kit) -> E
             "onb-lang-en",
             "English",
             "US & Global English",
-            "~31.9 MiB model",
-            "Fast streaming English with smart punctuation.",
+            "~33.7 MiB model",
+            "High-accuracy streaming English v11 model.",
             s.onb_english,
             |s| s.onb_english = !s.onb_english,
         ))

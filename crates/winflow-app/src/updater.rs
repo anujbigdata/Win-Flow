@@ -283,7 +283,7 @@ fn parse_hex_32(raw: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn resolve_public_keys() -> Vec<[u8; 32]> {
+pub(crate) fn resolve_public_keys() -> Vec<[u8; 32]> {
     if let Some(key) = debug_pubkey_override() {
         return vec![key];
     }

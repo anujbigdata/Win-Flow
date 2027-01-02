@@ -139,6 +139,17 @@ pub(crate) const APP_SCENES: &[AppScene] = &[
         scene_home(s);
         s.tab = NavTab::Languages;
     }),
+    ("languages-ota-ready", |s| {
+        scene_home(s);
+        s.tab = NavTab::Languages;
+        s.snapshot.legacy_en_migration_available = true;
+        s.snapshot.models_update.phase = crate::model_updater::ModelsUpdatePhase::Available {
+            count: 1,
+            total_bytes: 35_370_459,
+            upstream_commit: "1aeee83863b9".to_owned(),
+            notes: "TinyASR v11 English acoustic model (-26% fewer errors).".to_owned(),
+        };
+    }),
     ("languages-expanded", |s| {
         scene_home(s);
         s.tab = NavTab::Languages;
@@ -199,7 +210,7 @@ pub(crate) const APP_SCENES: &[AppScene] = &[
         s.onb_step = OnboardingStep::DownloadModels;
         s.snapshot.downloading_models = true;
         s.snapshot.download_bytes_done = 37_200_000;
-        s.snapshot.download_bytes_total = 71_776_200;
+        s.snapshot.download_bytes_total = 73_745_724;
         s.snapshot.download_speed_bps = 6_400_000;
         s.snapshot.download_status = Some("Downloading hi-mr-ur.tzf.gz (2/5) · 48%".to_owned());
         s.bridge.model_dl_progress().set(0.52);
@@ -222,7 +233,7 @@ pub(crate) const APP_SCENES: &[AppScene] = &[
         s.onb_step = OnboardingStep::DownloadModels;
         s.snapshot.downloading_models = false;
         s.snapshot.download_bytes_done = 0;
-        s.snapshot.download_bytes_total = 71_776_200;
+        s.snapshot.download_bytes_total = 73_745_724;
         s.snapshot.download_status = Some("Download failed".to_owned());
         s.snapshot.download_error = Some(
             "You appear to be offline or HuggingFace is unreachable right now. Check your internet connection and retry.".to_owned(),

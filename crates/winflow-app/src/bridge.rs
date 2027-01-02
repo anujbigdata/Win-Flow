@@ -11,11 +11,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rune::{AppHandle, Live, LiveText, OverlayHandle, ScreenEdge, Tray};
 use serde::{Deserialize, Serialize};
 use winflow_asr::catalog::{
-    REQUIRED_ARTIFACTS, artifacts_for_languages, core_and_any_pack_present, missing_artifacts,
+    REQUIRED_ARTIFACTS, artifacts_for_languages, core_and_any_pack_present, has_legacy_en_only,
+    missing_artifacts,
 };
 use winflow_asr::catalog_all::{
     ALL_PACK_ARTIFACTS, artifacts_for_language_codes, artifacts_for_pack_ids,
     catalog_language_by_code, pack_by_id,
+};
+use winflow_asr::manifest::{
+    ManifestModelEntry, ModelUpdatePlan, catalog_manifest_entries,
 };
 use winflow_asr::{AsrCommand, AsrEngine, AsrWorkerEvent, ModelsLoadState};
 use winflow_audio::{AudioDeviceInfo, AudioMeter, BAND_COUNT, CaptureSession, list_capture_devices};
@@ -35,8 +39,13 @@ use winflow_win32::hud_pill::Win32Hud;
 #[cfg(target_os = "windows")]
 use winflow_win32::inject::DeliveryStatus;
 
-use crate::downloader::{ModelDownloadPhase, run_selective_download_worker};
+use crate::downloader::{
+    ModelDownloadPhase, run_manifest_update_worker, run_selective_download_worker,
+};
 use crate::gpu::{GpuDeviceSummary, apply_gpu_preference, collect_hardware_gpus};
+use crate::model_updater::{
+    ModelsUpdatePhase, ModelsUpdateUiState, check_models_manifest_async,
+};
 use crate::tray::{tray_icon, tray_menu, tray_tooltip};
 use crate::ui::dashboard::DashboardState;
 use crate::ui::hud::HudState;
@@ -82,6 +91,10 @@ pub(crate) struct UiSnapshot {
     pub devices: Vec<AudioDeviceInfo>,
     pub models_state: ModelsLoadState,
     pub model_statuses: Vec<ModelFileStatus>,
+    #[serde(default)]
+    pub legacy_en_migration_available: bool,
+    #[serde(default)]
+    pub models_update: ModelsUpdateUiState,
     pub downloading_models: bool,
     pub download_status: Option<String>,
     pub download_error: Option<String>,
@@ -127,6 +140,8 @@ impl UiSnapshot {
                 models_dir: AppPaths::resolve_default().models_dir,
             },
             model_statuses,
+            legacy_en_migration_available: false,
+            models_update: ModelsUpdateUiState::for_headless(),
             downloading_models: false,
             download_status: None,
             download_error: None,
@@ -171,6 +186,9 @@ pub(crate) enum AppCommand {
     RefreshDevices,
     DownloadMissingModels,
     DownloadSelectedModels { english: bool, hindi: bool, hinglish: bool },
+    UpgradeEnglishModel,
+    CheckForModelUpdates,
+    ApplyModelUpdates,
     CancelModelDownload,
     CompleteOnboarding { language: LanguageMode },
     SimulateCapsTest,
@@ -285,6 +303,8 @@ fn load_initial_snapshot_inner(probe_gpus: bool) -> UiSnapshot {
             missing_files: missing,
         }
     };
+    let legacy_en_migration_available = has_legacy_en_only(&paths.models_dir);
+    let models_update = ModelsUpdateUiState::initial(&paths.models_dir);
     let file_phases = model_statuses
         .iter()
         .map(|m| {
@@ -313,6 +333,8 @@ fn load_initial_snapshot_inner(probe_gpus: bool) -> UiSnapshot {
         devices,
         models_state,
         model_statuses,
+        legacy_en_migration_available,
+        models_update,
         downloading_models: false,
         download_status: None,
         download_error: None,
@@ -361,6 +383,10 @@ pub(crate) enum OrchestratorEvent {
         message: String,
         model_statuses: Vec<ModelFileStatus>,
         file_phases: Vec<(String, ModelDownloadPhase)>,
+    },
+    ModelsManifestChecked {
+        manual: bool,
+        outcome: Result<Option<ModelUpdatePlan>, String>,
     },
 }
 
@@ -793,6 +819,10 @@ fn run_orchestrator_inner(
     snap.update = updater.state().clone();
     bridge.update_progress().set(snap.update.progress_ratio());
     update_ticker.set_active(updater.is_downloading());
+
+    if snap.settings.auto_check_updates && core_and_any_pack_present(&paths.models_dir) {
+        check_models_manifest_async(paths.models_dir.clone(), false, orch_tx.clone());
+    }
 
     let active_asr_session_id = Arc::new(AtomicU64::new(0));
     let audio_open_gen = Arc::new(AtomicU64::new(0));
@@ -1261,6 +1291,109 @@ fn run_orchestrator_inner(
                         snapshot_dirty = true;
                     }
                 }
+                AppCommand::UpgradeEnglishModel => {
+                    if !snap.downloading_models && !machine.is_busy() {
+                        let entries: Vec<ManifestModelEntry> = catalog_manifest_entries()
+                            .into_iter()
+                            .filter(|e| e.id == "asr-en")
+                            .collect();
+                        if !entries.is_empty() {
+                            if let Some(engine) = &asr {
+                                engine.send(AsrCommand::UnloadModels);
+                            }
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            download_cancel = Some(Arc::clone(&cancel));
+                            snap.downloading_models = true;
+                            snap.download_error = None;
+                            snap.download_bytes_done = 0;
+                            snap.download_bytes_total =
+                                entries.iter().map(|e| e.compressed_bytes).sum();
+                            snap.download_speed_bps = 0;
+                            snap.download_status =
+                                Some("Upgrading English acoustic model (en.tzf)...".to_owned());
+                            snap.models_update.phase = ModelsUpdatePhase::Applying;
+                            bridge.model_dl_progress().set(0.0);
+                            snapshot_dirty = true;
+                            let models_dir = paths.models_dir.clone();
+                            let tx = orch_tx.clone();
+                            let live_prog = bridge.model_dl_progress();
+                            let seq = snap.models_update.manifest_sequence;
+                            let enabled = snap.settings.enabled_languages.clone();
+                            let extra = snap.settings.selected_extra_language.clone();
+                            let _ = thread::Builder::new()
+                                .name("winflow-model-upgrade".to_owned())
+                                .spawn(move || {
+                                    run_manifest_update_worker(
+                                        &models_dir,
+                                        entries,
+                                        seq,
+                                        enabled,
+                                        extra,
+                                        cancel,
+                                        live_prog,
+                                        tx,
+                                    )
+                                });
+                        }
+                    }
+                }
+                AppCommand::CheckForModelUpdates => {
+                    snap.models_update.phase = ModelsUpdatePhase::Checking;
+                    snapshot_dirty = true;
+                    check_models_manifest_async(paths.models_dir.clone(), true, orch_tx.clone());
+                }
+                AppCommand::ApplyModelUpdates => {
+                    if !snap.downloading_models && !machine.is_busy() {
+                        let entries = if !snap.models_update.pending_entries.is_empty() {
+                            snap.models_update.pending_entries.clone()
+                        } else if snap.legacy_en_migration_available {
+                            catalog_manifest_entries()
+                                .into_iter()
+                                .filter(|e| e.id == "asr-en")
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if !entries.is_empty() {
+                            if let Some(engine) = &asr {
+                                engine.send(AsrCommand::UnloadModels);
+                            }
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            download_cancel = Some(Arc::clone(&cancel));
+                            snap.downloading_models = true;
+                            snap.download_error = None;
+                            snap.download_bytes_done = 0;
+                            snap.download_bytes_total =
+                                entries.iter().map(|e| e.compressed_bytes).sum();
+                            snap.download_speed_bps = 0;
+                            snap.download_status =
+                                Some("Applying signed speech model updates...".to_owned());
+                            snap.models_update.phase = ModelsUpdatePhase::Applying;
+                            bridge.model_dl_progress().set(0.0);
+                            snapshot_dirty = true;
+                            let models_dir = paths.models_dir.clone();
+                            let tx = orch_tx.clone();
+                            let live_prog = bridge.model_dl_progress();
+                            let seq = snap.models_update.manifest_sequence;
+                            let enabled = snap.settings.enabled_languages.clone();
+                            let extra = snap.settings.selected_extra_language.clone();
+                            let _ = thread::Builder::new()
+                                .name("winflow-model-ota".to_owned())
+                                .spawn(move || {
+                                    run_manifest_update_worker(
+                                        &models_dir,
+                                        entries,
+                                        seq,
+                                        enabled,
+                                        extra,
+                                        cancel,
+                                        live_prog,
+                                        tx,
+                                    )
+                                });
+                        }
+                    }
+                }
                 AppCommand::CancelModelDownload => {
                     if let Some(flag) = download_cancel.take() {
                         flag.store(true, Ordering::Release);
@@ -1558,14 +1691,85 @@ fn run_orchestrator_inner(
                 snap.download_status = Some(message);
                 snap.model_statuses = model_statuses;
                 snap.download_file_phases = file_phases;
+                snap.legacy_en_migration_available = has_legacy_en_only(&paths.models_dir);
                 if ok {
                     snap.download_bytes_done = snap.download_bytes_total;
+                    snap.models_update.pending_entries.clear();
+                    snap.models_update.phase = if snap.models_update.incompatible_count > 0 {
+                        ModelsUpdatePhase::AppUpgradeRequired {
+                            incompatible_count: snap.models_update.incompatible_count,
+                        }
+                    } else if snap.legacy_en_migration_available {
+                        ModelsUpdateUiState::initial(&paths.models_dir).phase
+                    } else {
+                        ModelsUpdatePhase::UpToDate
+                    };
                     if let Some(engine) = &asr {
                         engine.send(AsrCommand::PrepareModels {
                             models_dir: paths.models_dir.clone(),
                             low_ram_mode: snap.settings.low_ram_mode,
                             idle_unload_secs: snap.settings.idle_unload_secs,
                         });
+                    }
+                } else {
+                    snap.models_update.phase = ModelsUpdateUiState::initial(&paths.models_dir).phase;
+                }
+                snapshot_dirty = true;
+            }
+
+            OrchestratorEvent::ModelsManifestChecked { manual, outcome } => {
+                snap.legacy_en_migration_available = has_legacy_en_only(&paths.models_dir);
+                match outcome {
+                    Ok(None) => {
+                        snap.models_update = ModelsUpdateUiState::initial(&paths.models_dir);
+                        if matches!(snap.models_update.phase, ModelsUpdatePhase::Idle) {
+                            snap.models_update.phase = ModelsUpdatePhase::UpToDate;
+                        }
+                    }
+                    Ok(Some(plan)) => {
+                        snap.models_update.manifest_sequence = plan.manifest_sequence;
+                        snap.models_update.incompatible_count =
+                            plan.incompatible_app_required.len();
+                        if !plan.compatible_updates.is_empty() {
+                            let entries: Vec<ManifestModelEntry> = plan
+                                .compatible_updates
+                                .into_iter()
+                                .map(|u| u.entry)
+                                .collect();
+                            let count = entries.len();
+                            let total_bytes: u64 =
+                                entries.iter().map(|e| e.compressed_bytes).sum();
+                            let notes = entries
+                                .iter()
+                                .find(|e| !e.notes.trim().is_empty())
+                                .map(|e| e.notes.clone())
+                                .unwrap_or_else(|| {
+                                    "Updated TinyASR weights ready to install.".to_owned()
+                                });
+                            snap.models_update.pending_entries = entries;
+                            snap.models_update.phase = ModelsUpdatePhase::Available {
+                                count,
+                                total_bytes,
+                                upstream_commit: plan.upstream_commit,
+                                notes,
+                            };
+                        } else if !plan.incompatible_app_required.is_empty() {
+                            snap.models_update.pending_entries.clear();
+                            snap.models_update.phase = ModelsUpdatePhase::AppUpgradeRequired {
+                                incompatible_count: plan.incompatible_app_required.len(),
+                            };
+                        } else {
+                            snap.models_update.pending_entries.clear();
+                            snap.models_update.phase = ModelsUpdatePhase::UpToDate;
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            snap.models_update.phase = ModelsUpdatePhase::Error { message: err };
+                        } else {
+                            snap.models_update.phase =
+                                ModelsUpdateUiState::initial(&paths.models_dir).phase;
+                        }
                     }
                 }
                 snapshot_dirty = true;

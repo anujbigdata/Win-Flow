@@ -164,7 +164,7 @@ fn scene_error_toast(s: &mut HudState) {
     s.presentation = HudPresentation::Toast {
         kind: ToastKind::Error,
         title: "Offline models missing".to_owned(),
-        detail: "Open Manage Languages to download (~68.5 MiB)".to_owned(),
+        detail: "Open Manage Languages to download (~70.3 MiB)".to_owned(),
     };
 }
 

@@ -1,0 +1,250 @@
+name: Watch TinyASR Upstream Models
+
+on:
+  schedule:
+    # Check daily at 04:15 UTC for upstream dkaraush/tinyasr model or runtime updates.
+    - cron: "15 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force_publish:
+        description: "Re-publish signed models-manifest.json even if hashes match"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: watch-tinyasr-upstream
+  cancel-in-progress: false
+
+jobs:
+  check-tinyasr:
+    name: Check TinyASR Models & ABI Compatibility
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect upstream dkaraush/tinyasr main commit & compatibility diff
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{
+            "User-Agent" = "Win-Flow-Watcher/1.0"
+            "Accept"     = "application/vnd.github+json"
+          }
+          $commitResp = Invoke-RestMethod "https://api.github.com/repos/dkaraush/tinyasr/commits/main" -Headers $headers
+          $upstreamSha = $commitResp.sha.Trim()
+
+          $upstreamMd = Get-Content "third_party/tinyasr/UPSTREAM.md" -Raw
+          $pinnedSha = ""
+          if ($upstreamMd -match '([0-9a-fA-F]{40})') {
+            $pinnedSha = $matches[1].ToLowerInvariant()
+          }
+
+          $libRs = Get-Content "third_party/tinyasr/src/lib.rs" -Raw
+          $localAbi = 11
+          if ($libRs -match 'pub\s+fn\s+version\s*\(\)\s*->\s*u32\s*\{\s*(\d+)\s*\}') {
+            $localAbi = [int]$matches[1]
+          }
+
+          $engineChanged = $false
+          $maxUpstreamModelVer = $localAbi
+          $modelsJson = Invoke-RestMethod "https://raw.githubusercontent.com/dkaraush/tinyasr/main/models.json" -Headers $headers
+          foreach ($m in $modelsJson) {
+            if ([int]$m.version -gt $maxUpstreamModelVer) {
+              $maxUpstreamModelVer = [int]$m.version
+            }
+          }
+          if ($maxUpstreamModelVer -gt $localAbi) {
+            $engineChanged = $true
+          }
+
+          $compareSummary = ""
+          if (-not [string]::IsNullOrWhiteSpace($pinnedSha) -and ($pinnedSha -ne $upstreamSha)) {
+            $cmpUrl = "https://api.github.com/repos/dkaraush/tinyasr/compare/$pinnedSha...$upstreamSha"
+            $cmp = Invoke-RestMethod $cmpUrl -Headers $headers
+            $changedPaths = @($cmp.files | ForEach-Object { $_.filename })
+            $runtimeTouches = @($changedPaths | Where-Object { $_ -match '^(src/|include/|Cargo\.toml$)' })
+            if ($runtimeTouches.Count -gt 0) {
+              $engineChanged = $true
+            }
+            $topCommits = @($cmp.commits | Select-Object -First 8 | ForEach-Object { "- $($_.sha.Substring(0, 7)) $($_.commit.message.Split("`n")[0])" })
+            $compareSummary = $topCommits -join "`n"
+          }
+
+          "upstream_sha=$upstreamSha" >> $env:GITHUB_OUTPUT
+          "pinned_sha=$pinnedSha" >> $env:GITHUB_OUTPUT
+          "local_abi=$localAbi" >> $env:GITHUB_OUTPUT
+          "max_model_ver=$maxUpstreamModelVer" >> $env:GITHUB_OUTPUT
+          "engine_changed=$($engineChanged.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+          if (-not [string]::IsNullOrWhiteSpace($compareSummary)) {
+            $compareFile = Join-Path $env:RUNNER_TEMP "upstream-commits.md"
+            Set-Content -Path $compareFile -Value $compareSummary -Encoding UTF8
+          }
+
+      - name: Setup Rust toolchain (for winflow-pack models-manifest)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & winflow-pack build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-pack-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build winflow-pack
+        run: cargo build --release --locked -p winflow-app --bin winflow-pack
+
+      - name: Generate, diff & Ed25519-sign models-manifest.json
+        id: manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINFLOW_UPDATE_SIGNING_KEY: ${{ secrets.WINFLOW_UPDATE_SIGNING_KEY }}
+        run: |
+          $forcePublish = ("${{ github.event.inputs.force_publish }}" -eq "true")
+          $prevJsonPath = Join-Path $env:RUNNER_TEMP "prev-models-manifest.json"
+          $prevSeq = 0
+          $prevHashMap = @{}
+          $hasPrev = $false
+
+          try {
+            $prevUrl = "https://github.com/${{ github.repository }}/releases/download/models-latest/models-manifest.json"
+            Invoke-WebRequest -UseBasicParsing -Uri $prevUrl -OutFile $prevJsonPath
+            $prevObj = Get-Content $prevJsonPath -Raw | ConvertFrom-Json
+            $prevSeq = [uint64]$prevObj.sequence
+            foreach ($m in $prevObj.models) {
+              $prevHashMap[$m.id] = "$($m.gz_sha256)|$($m.min_tinyasr_version)|$($m.unpacked_filename)|$($m.url)"
+            }
+            $hasPrev = $true
+          } catch {
+            Write-Host "No existing models-manifest.json on models-latest release yet; bootstrapping initial manifest."
+          }
+
+          $nowEpoch = [uint64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $nextSeq = [Math]::Max($prevSeq + 1, $nowEpoch)
+
+          New-Item -ItemType Directory -Force -Path "target/bundle" | Out-Null
+          $outManifest = "target/bundle/models-manifest.json"
+
+          $packArgs = @(
+            "models-manifest",
+            "--fetch-upstream",
+            "--upstream-commit", "${{ steps.upstream.outputs.upstream_sha }}",
+            "--sequence", "$nextSeq",
+            "--out", $outManifest
+          )
+          if (-not [string]::IsNullOrWhiteSpace($env:WINFLOW_UPDATE_SIGNING_KEY)) {
+            $packArgs += @("--key-env", "WINFLOW_UPDATE_SIGNING_KEY")
+          } else {
+            Write-Warning "WINFLOW_UPDATE_SIGNING_KEY is not configured; refusing unsigned manifest publish."
+            "should_publish=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          .\target\release\winflow-pack.exe @packArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $nextObj = Get-Content $outManifest -Raw | ConvertFrom-Json
+          $modelsChanged = (-not $hasPrev) -or $forcePublish -or ($nextObj.models.Count -ne $prevHashMap.Count)
+          $changedIds = New-Object System.Collections.Generic.List[string]
+
+          foreach ($m in $nextObj.models) {
+            $sig = "$($m.gz_sha256)|$($m.min_tinyasr_version)|$($m.unpacked_filename)|$($m.url)"
+            if (-not $prevHashMap.ContainsKey($m.id) -or $prevHashMap[$m.id] -ne $sig) {
+              $modelsChanged = $true
+              $changedIds.Add("$($m.id) ($($m.gz_filename), v$($m.min_tinyasr_version))")
+            }
+          }
+
+          "should_publish=$($modelsChanged.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "next_seq=$nextSeq" >> $env:GITHUB_OUTPUT
+          "changed_summary=$($changedIds -join ', ')" >> $env:GITHUB_OUTPUT
+          Write-Host "Models changed: $modelsChanged ($($changedIds -join ', '))"
+
+      - name: Publish signed models-manifest.json to rolling models-latest prerelease
+        if: steps.manifest.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $manifestPath = "target/bundle/models-manifest.json"
+          $shaPath = "target/bundle/models-manifest.sha256.txt"
+          $hash = (Get-FileHash -Algorithm SHA256 $manifestPath).Hash.ToLowerInvariant()
+          Set-Content -Path $shaPath -Value "$hash  models-manifest.json" -Encoding ASCII
+
+          $tagExists = $false
+          gh release view models-latest *> $null
+          if ($LASTEXITCODE -eq 0) { $tagExists = $true }
+
+          $notes = @"
+Rolling Ed25519-signed TinyASR OTA model manifest for Win-Flow.
+
+- **Sequence:** `${{ steps.manifest.outputs.next_seq }}`
+- **Upstream Commit:** ``${{ steps.upstream.outputs.upstream_sha }}``
+- **Win-Flow Compatible ABI:** ``tinyasr::version() <= ${{ steps.upstream.outputs.local_abi }}``
+- **Updated Entries:** ${{ steps.manifest.outputs.changed_summary }}
+
+> Kept marked as **prerelease** so GitHub's ``/releases/latest`` redirect always resolves exclusively to versioned Win-Flow app releases (e.g. ``v0.1.8``).
+"@
+
+          if ($tagExists) {
+            gh release upload models-latest $manifestPath $shaPath --clobber
+            gh release edit models-latest --notes $notes --prerelease
+          } else {
+            gh release create models-latest $manifestPath $shaPath --title "Win-Flow Rolling Model Manifest (OTA)" --notes $notes --prerelease
+          }
+
+      - name: Open or update deduplicated issue if TinyASR engine ABI changed
+        if: steps.upstream.outputs.engine_changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh label create "upstream-tinyasr" --color "0E8A16" --description "Upstream dkaraush/tinyasr runtime or ABI updates" --force *> $null
+
+          $openIssuesJson = gh issue list --label "upstream-tinyasr" --state open --json number,title
+          $openIssues = if ([string]::IsNullOrWhiteSpace($openIssuesJson)) { @() } else { $openIssuesJson | ConvertFrom-Json }
+
+          $shortSha = "${{ steps.upstream.outputs.upstream_sha }}".Substring(0, 7)
+          $title = "Upstream TinyASR update detected ($shortSha, ABI v${{ steps.upstream.outputs.max_model_ver }})"
+
+          $compareFile = Join-Path $env:RUNNER_TEMP "upstream-commits.md"
+          $commitsBlock = if (Test-Path $compareFile) { Get-Content $compareFile -Raw } else { "_See upstream commit log._" }
+
+          $body = @"
+### Upstream TinyASR Runtime / ABI Change Detected
+
+- **Pinned in Win-Flow:** ``${{ steps.upstream.outputs.pinned_sha }}`` (``tinyasr::version() == ${{ steps.upstream.outputs.local_abi }}``)
+- **Upstream ``dkaraush/tinyasr`` ``main``:** ``${{ steps.upstream.outputs.upstream_sha }}`` (max model ``version: ${{ steps.upstream.outputs.max_model_ver }}``)
+- **OTA Manifest Action:** Models with ``min_tinyasr_version <= ${{ steps.upstream.outputs.local_abi }}`` continue syncing via ``models-latest``. Any model requiring ``v${{ steps.upstream.outputs.max_model_ver }}`` is gated safely until ``third_party/tinyasr`` is synced and a new Win-Flow release is published.
+
+#### Recent Upstream Commits
+$commitsBlock
+
+#### Next Maintainer Steps
+1. Sync ``third_party/tinyasr/src/`` & re-verify Option C2 shared-VAD/TinyPar/pool patches.
+2. Update ``third_party/tinyasr/UPSTREAM.md`` and run ``cargo test --workspace``.
+3. Bump app version per ``RELEASE.md`` and publish new binary release so desktop users auto-update seamlessly.
+"@
+
+          if ($openIssues.Count -gt 0) {
+            $issueNum = $openIssues[0].number
+            gh issue comment $issueNum --body $body
+            gh issue edit $issueNum --title $title
+          } else {
+            gh issue create --title $title --label "upstream-tinyasr" --body $body
+          }

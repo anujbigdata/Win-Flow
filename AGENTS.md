@@ -11,9 +11,9 @@ Core requirements:
 1. **Language & Platform:** Rust desktop application targeting Windows (`x86_64-pc-windows-gnullvm` and `x86_64-pc-windows-msvc`).
 2. **Offline Speech Recognition (`dkaraush/tinyasr`):**
    - Consume `tinyasr` directly as a Rust crate (`edition = "2024"`, `#![deny(unsafe_code)]`, zero Cargo deps).
-   - **Strictly selective models:** Download and install **only** the 5 files needed for **English**, **Hindi**, and **Hinglish** (~68.5 MiB compressed total) into `%LOCALAPPDATA%\WinFlow\models\` (or local `./models/` during dev). **Never** download all 40 languages and **never** commit model binaries to Git.
+   - **Strictly selective models:** Download and install **only** the 5 files needed for **English**, **Hindi**, and **Hinglish** (~70.3 MiB compressed total) into `%LOCALAPPDATA%\WinFlow\models\` (or local `./models/` during dev). **Never** download all 40 languages and **never** commit model binaries to Git.
    - Supported languages & modes:
-     - **English (`en`)**: `en-ru-uk.tzf` with lang code `"en"` (`chunk=16` / 320 ms, EOU head).
+     - **English (`en`)**: `en.tzf` (TinyASR v11, codes `en-US`/`en-CA`/`en-GB`/`en-AU`, resolved automatically from `"en"` with `en-ru-uk.tzf` fallback for legacy upgrades & `ru`/`uk` support).
      - **Hindi (`hi-Deva`)**: `hi-mr-ur.tzf` with lang code `"hi-Deva"` (pure Devanagari with `।`).
      - **Hinglish (`hi`)**: `tinyasr` does not ship a separate `hinglish.tzf`. `hi-mr-ur.tzf` lang `"hi"` natively outputs Devanagari Hindi + inline Latin English tokens + `.` punctuation. Combine with `tinylid` (`["en", "hi"]`) speech routing + optional offline Devanagari→Romanized Latin post-processing (`winflow-asr::hinglish`).
 3. **Frontend UI (`anomalyco/rune` + `rune-kit`):**
@@ -52,21 +52,22 @@ Rules:
 ## 3. Pinned Upstreams & Environment Notes
 
 - **Rust Toolchain:** Verified on `rustc 1.101.0` / `cargo 1.101.0` (`x86_64-pc-windows-gnullvm` with `MartinStorsjo.LLVM-MinGW` `dlltool.exe` on `PATH`; `edition = "2024"`). Keep compatibility with both `x86_64-pc-windows-gnullvm` and `x86_64-pc-windows-msvc`.
-- **Pinned `dkaraush/tinyasr`:** `main` @ `c2e03f26442ab2e4b9e14c3919a85eede2f86d84` (vendored source-only in `third_party/tinyasr/` without `models/` so `cargo` never clones all 40 languages)
+- **Pinned `dkaraush/tinyasr`:** `main` @ `1aeee83863b9fd795a8b994965d379735dfdab67` (vendored source-only in `third_party/tinyasr/` without `models/` so `cargo` never clones all 40 languages; `tinyasr::version() == 11`)
 - **Pinned `anomalyco/rune`:** `dev` @ `25a802768bf3282b8773a6634c1a53326245d507`
 - **Model files (HuggingFace `TelegramMessenger/TinyASR`, `models/`):**
-  - `en-ru-uk.tzf.gz` (`33,400,935` B, SHA-256 `5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53`)
+  - `en.tzf.gz` (`35,370,459` B, SHA-256 `90099a89382206519d84202a902d818cac6779187932e2b1f4571c48ba314574`)
   - `hi-mr-ur.tzf.gz` (`31,845,582` B, SHA-256 `e3e961db0dfb0fc7508b70015280a1e7aae97d5a458840ca08b7d475e59a94ed`)
   - `silero_vad.onnx.gz` (`1,936,861` B, SHA-256 `4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13`)
   - `tinylid.bin.gz` (`3,877,996` B, SHA-256 `40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876`)
   - `tinypar.tpar.gz` (`714,826` B, SHA-256 `cc84c450dd4e4fd84932e09f1e4154cced22ce2026a2e949d26ceeca072a4d50`)
+- **Signed OTA Model Manifest:** `winflow-pack models-manifest` builds & Ed25519-signs `models-manifest.json` (`min_tinyasr_version` gated), monitored daily by `.github/workflows/watch-tinyasr.yml` on the `models-latest` prerelease.
 
 ---
 
 ## 4. Common Commands
 
 ```powershell
-# Download & verify the 5 offline models (~68.5 MiB compressed) into %LOCALAPPDATA%\WinFlow\models
+# Download & verify the 5 offline models (~70.3 MiB compressed) into %LOCALAPPDATA%\WinFlow\models
 powershell -ExecutionPolicy Bypass -File scripts/fetch-models.ps1
 
 # Check & test workspace

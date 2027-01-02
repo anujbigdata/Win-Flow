@@ -27,14 +27,16 @@ pub struct ModelArtifact {
 }
 
 /// Exactly the 5 HuggingFace `TelegramMessenger/TinyASR` files required for English, Hindi, and Hinglish.
+pub const LEGACY_EN_RU_UK_UNPACKED: &str = "en-ru-uk.tzf";
+
 pub const REQUIRED_ARTIFACTS: &[ModelArtifact] = &[
     ModelArtifact {
         id: "asr-en",
-        gz_filename: "en-ru-uk.tzf.gz",
-        unpacked_filename: "en-ru-uk.tzf",
-        compressed_bytes: 33_400_935,
-        gz_sha256: "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
-        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz",
+        gz_filename: "en.tzf.gz",
+        unpacked_filename: "en.tzf",
+        compressed_bytes: 35_370_459,
+        gz_sha256: "90099a89382206519d84202a902d818cac6779187932e2b1f4571c48ba314574",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en.tzf.gz",
     },
     ModelArtifact {
         id: "asr-hi",
@@ -283,10 +285,29 @@ pub struct ModelPaths {
     pub para: PathBuf,
 }
 
+/// Returns `true` when legacy `en-ru-uk.tzf` exists on disk while upgraded `en.tzf` is missing.
+pub fn has_legacy_en_only(models_dir: &Path) -> bool {
+    !models_dir
+        .join("en.tzf")
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() > 0)
+        && models_dir
+            .join(LEGACY_EN_RU_UK_UNPACKED)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 impl ModelPaths {
     pub fn from_dir(models_dir: &Path) -> Self {
+        let new_en = models_dir.join("en.tzf");
+        let legacy_en = models_dir.join(LEGACY_EN_RU_UK_UNPACKED);
+        let en_asr = if new_en.is_file() || !legacy_en.is_file() {
+            new_en
+        } else {
+            legacy_en
+        };
         Self {
-            en_asr: models_dir.join("en-ru-uk.tzf"),
+            en_asr,
             hi_asr: models_dir.join("hi-mr-ur.tzf"),
             vad: models_dir.join("silero_vad.onnx"),
             lid: models_dir.join("tinylid.bin"),
@@ -303,10 +324,10 @@ mod tests {
     fn selective_catalog_only_includes_five_required_files() {
         assert_eq!(REQUIRED_ARTIFACTS.len(), 5);
         let total_bytes: u64 = REQUIRED_ARTIFACTS.iter().map(|a| a.compressed_bytes).sum();
-        assert_eq!(total_bytes, 71_776_200);
+        assert_eq!(total_bytes, 73_745_724);
 
         let en_only = artifacts_for_languages(true, false, false);
-        assert_eq!(en_only.len(), 3); // en-ru-uk + vad + para
+        assert_eq!(en_only.len(), 3); // en.tzf + vad + para
         let all_three = artifacts_for_languages(true, true, true);
         assert_eq!(all_three.len(), 5);
     }
